@@ -97,7 +97,7 @@ class ForceResponse(Supercell):
         self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
                      if g.nlcc else None)
 
-    def force(self, sites, p, w, *, operations=()):
+    def force(self, sites, p, w, *, operations=(), ne=None):
         g = self.g
         if g.nchannels == 1 and p.ndim == 3:
             p, w = p[None], w[None]
@@ -105,9 +105,10 @@ class ForceResponse(Supercell):
         offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in self.species])
         packed = [pack_density(grid, block, offsets, kpoints=self.super_k) for block in g.charge_matrix(p)]
         rho = np.array([ao_density(grid, dm, symmetric=True, packed=True) for dm in packed])
-        for r, ch in zip(rho, g.channels):
-            if ch.ne:
-                r *= ch.ne*len(self.cells)/(grid.grid_weight*r.sum())
+        targets = [ch.ne for ch in g.channels] if ne is None else ne
+        for r, target in zip(rho, targets):
+            if target:
+                r *= target*len(self.cells)/(grid.grid_weight*r.sum())
         total = rho.sum(axis=0)
         ions = LocalIonicPotential(self.lattice, sites, self.species, self.mesh, g.upf,
                                    g.cutoff, pseudo_rcut=g.rcut)
@@ -174,10 +175,15 @@ class ForceResponse(Supercell):
         operations = ()
         if self.wave.symmetry_derivatives:
             operations = displaced_operations(self.wave, self, atom, axis, dp[0])
-        plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw, operations=operations)
+        dne = getattr(response, "dne", None)
+        ne_plus = [ch.ne + step*float(np.real(dn)) for ch, dn in zip(self.g.channels, dne)] if dne is not None else None
+        ne_minus = [ch.ne - step*float(np.real(dn)) for ch, dn in zip(self.g.channels, dne)] if dne is not None else None
+        plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw,
+                          operations=operations, ne=ne_plus)
         minus = self._reverse(atom, axis, response, plus) if self.wave.little_group else None
         if minus is None:
-            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw, operations=operations)
+            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw,
+                               operations=operations, ne=ne_minus)
         df = (plus-minus).reshape(len(self.cells), -1) / (2*step)
         scale = 1 if self.self_inverse else 2
         return -scale * (self.phase.conj() @ df) / len(self.cells)

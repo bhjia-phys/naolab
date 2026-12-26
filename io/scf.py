@@ -6,7 +6,7 @@ import numpy as np
 
 class SCFBands:
     """Keep the SCF axis convention. Only collinear spin has two sets of bands."""
-    def __init__(self, state):
+    def __init__(self, state, *, allow_metallic=False):
         if not bool(state["converged"]):
             raise ValueError("Response calculations require a converged SCF")
         self.nspin = ns = int(state["nspin"])
@@ -34,6 +34,10 @@ class SCFBands:
         self.occ = np.asarray(state["occupations"])
         self.rho = np.asarray(state["spin_density" if ns == 2 else "density"])
         self.nlcc = bool(state["nlcc"])
+        self.smearing = str(np.asarray(state["smearing_method"]).item()) if "smearing_method" in state else "fixed"
+        self.width = float(np.asarray(state["smearing_sigma_Ry"]).item()) if "smearing_sigma_Ry" in state else 0.
+        self.fermi = np.asarray(state["fermi_Ry"], dtype=float) if "fermi_Ry" in state else None
+        self.nupdown = float(np.asarray(state["nupdown"]).item()) if "nupdown" in state else 0.
         leading = (2,) if ns == 2 else ()
         bands = leading + (len(self.k),)
         coefficients = bands + ((2,) if ns == 4 else ())
@@ -48,16 +52,26 @@ class SCFBands:
             if m.shape != (3, *self.mesh) or not np.isfinite(m).all():
                 raise ValueError("Expected three finite magnetization density components")
         filling = 2 if ns == 1 else 1
+        self.metallic = allow_metallic and self.smearing != "fixed"
         self.counts = []
-        for f, e in zip(self.channels(self.occ), self.channels(self.e)):
-            n = int(np.count_nonzero(f[0] > .5))
-            if (np.any(abs(f[:, :n]-filling) > 1e-8) or np.any(abs(f[:, n:]) > 1e-8)
-                    or n >= e.shape[-1] or (n and e[:, n:].min() <= e[:, :n].max()+1e-8)):
-                raise ValueError("Response requires integer occupations, a gap and empty bands in each spin channel")
-            self.counts.append(n)
-        if abs(sum(self.counts)*filling-self.charges.sum()) > 1e-7:
-            raise ValueError("SCF bands do not describe a neutral cell")
-        self.no = self.counts if ns == 2 else self.counts[0]
+        if not self.metallic:
+            for f, e in zip(self.channels(self.occ), self.channels(self.e)):
+                n = int(np.count_nonzero(f[0] > .5))
+                if (np.any(abs(f[:, :n]-filling) > 1e-8) or np.any(abs(f[:, n:]) > 1e-8)
+                        or n >= e.shape[-1] or (n and e[:, n:].min() <= e[:, :n].max()+1e-8)):
+                    raise ValueError("Response requires integer occupations, a gap and empty bands in each spin channel")
+                self.counts.append(n)
+            if abs(sum(self.counts)*filling-self.charges.sum()) > 1e-7:
+                raise ValueError("SCF bands do not describe a neutral cell")
+            self.no = self.counts if ns == 2 else self.counts[0]
+        else:
+            if self.smearing not in ("fd", "gauss", "mp", "mp2", "mv") or not (np.isfinite(self.width) and self.width > 0):
+                raise ValueError("Metallic response requires a supported smearing_method and positive smearing_sigma_Ry")
+            ne_channels = [float(self.weights @ f.sum(axis=1)) for f in self.channels(self.occ)]
+            if abs(sum(ne_channels) - self.charges.sum()) > 1e-6:
+                raise ValueError("SCF bands do not describe a neutral cell")
+            self.counts = [int(np.count_nonzero(np.max(abs(f), axis=0) > 1e-12)) for f in self.channels(self.occ)]
+            self.no = self.counts if ns == 2 else self.counts[0]
 
     def channels(self, array):
         return array if self.nspin == 2 else array[None]

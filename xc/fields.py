@@ -60,10 +60,10 @@ class LocalXC:
     """Input and potential have shape (nspin, nx_local, ny, nz). Include frozen cores in rho."""
     def __init__(self, rho, fft, functional, library=None, *, response=False, alpha=0., omega=.11):
         self.nspin = len(rho)
-        self.gga = functional in ("pbe", "pbe0", "hse")
+        self.gga = functional in ("pbe", "pbesol", "pbe0", "hse")
         self.kernel = None
-        if response and functional not in ("lda", "pbe", "pbe0"):
-            raise ValueError("LocalXC response requires LDA, PBE or the local part of PBE0")
+        if response and functional not in ("lda", "pbe", "pbesol", "pbe0"):
+            raise ValueError("LocalXC response requires LDA, PBE, PBEsol or the local part of PBE0")
         if functional == "hf":
             self.eps = np.zeros_like(rho[0])
             self.v = np.zeros_like(rho)
@@ -84,7 +84,7 @@ class LocalXC:
                 if self.gga:
                     active = (r > 1e-6) & (sigma >= 1e-10)
                     _, _, rr, rs, ss = pbe_coefficients(abs(r), np.where(active, sigma, 0.), library, 2,
-                                                        1e-10, alpha=alpha)
+                                                        1e-10, alpha=alpha, functional=functional)
                     self.kernel = (vs, rr, rs*active, ss*active)
                 else:
                     self.kernel = derivatives_lda(abs(r), library, order=2, density_cutoff=1e-10)[1]

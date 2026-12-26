@@ -149,9 +149,9 @@ class System:
             if len(names) != 1:
                 raise ValueError("Choose dft_functional explicitly when the UPFs disagree")
             xc, = names
-        self.functional = {"pz": "lda", "hse06": "hse"}.get(xc, xc)
-        if self.functional not in ("lda", "pbe", "pbe0", "hf", "hse"):
-            raise ValueError("Supported functionals are LDA (PZ), PBE, HF, HSE and PBE0")
+        self.functional = {"pz": "lda", "slapznogxnogc": "lda", "slapwpbxpbc": "pbe", "hse06": "hse"}.get(xc, xc)
+        if self.functional not in ("lda", "pbe", "pbesol", "pbe0", "hf", "hse"):
+            raise ValueError("Supported functionals are LDA (PZ), PBE, PBEsol, HF, HSE and PBE0")
         self.alpha, self.omega = 0., .11
         if self.functional in ("hf", "pbe0", "hse"):
             screened = self.functional == "hse"

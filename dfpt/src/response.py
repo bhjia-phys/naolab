@@ -1,4 +1,4 @@
-"""Insulating static Sternheimer response in a complete finite NAO basis."""
+"""Insulating and metallic static Sternheimer response in a complete finite NAO basis."""
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -6,6 +6,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from bloch import k_partners
+from dft.src.occupations import occupation_divided_difference
 from linalg import solve_linear
 from ao.low_rank import check_mode
 from symbasis.options import Integrals
@@ -16,7 +17,7 @@ from .fields import FourierGrid
 @dataclass
 class Response:
     """Only collinear spin has a channel axis. Spinor dp and dw have spin-major AO axes."""
-    D: np.ndarray                # (k, final band m, initial band n), Ry/Bohr
+    D: np.ndarray                # (k, final band m, initial band n), fixed-AO vertex, Ry/Bohr
     dp: np.ndarray               # (k, final AO, initial AO)
     dw: np.ndarray               # energy-weighted density matrix, Ry/Bohr
     density: np.ndarray          # full quasi-periodic response on the primitive grid
@@ -25,10 +26,53 @@ class Response:
     density_residual: float
     dm_residual: float
     sternheimer_residual: float
+    D_pulay: np.ndarray = None   # Pulay-corrected NAO vertex (includes incomplete-basis moving AO), Ry/Bohr
+    dmu: object = 0.             # q=0 chemical-potential shift(s) in Ry/Bohr (scalar or spin pair)
+    dne: object = None           # q=0 per-spin charge transfer for unconstrained collinear metals
 
 
-def sternheimer(ground, partner, h, s, *, check_residual=False):
+def metallic_sternheimer(ground, partner, h, s, *, dmu=0., check_residual=False):
+    """Exact Fréchet derivative of smeared P = f(S^-1 H - mu) and W = S^-1 H f(S^-1 H - mu)."""
+    g = ground
+    p = np.empty_like(h)
+    w = np.empty_like(h)
+    residual = 0.
+    degeneracy = getattr(g, "degeneracy", 2)
+    for k, K in enumerate(partner):
+        ck, cK = g.c[k], g.c[K]
+        ek, eK = g.e[k], g.e[K]
+        fk, fK = g.f_tilde[k], g.f_tilde[K]
+        hm = cK.conj().T @ h[k] @ ck
+        sm = cK.conj().T @ s[k] @ ck
+        e_avg = .5*(eK[:, None] + ek[None, :])
+        f_avg = .5*(fK[:, None] + fk[None, :])
+        ef_avg = .5*(eK[:, None]*fK[:, None] + ek[None, :]*fk[None, :])
+        theta = occupation_divided_difference(eK[:, None], ek[None, :], g.mu, g.width, g.smearing)
+        phi = f_avg + e_avg*theta
+        dm_eff = hm - e_avg*sm
+        delta_p = degeneracy*(theta*dm_eff - f_avg*sm)
+        delta_w = degeneracy*(phi*dm_eff - ef_avg*sm)
+        if K == k and dmu != 0.:
+            idx = np.arange(len(ek))
+            shift = degeneracy*g.df_de[k]*dmu
+            delta_p[idx, idx] -= shift
+            delta_w[idx, idx] -= ek*shift
+        ck_h = ck.conj().T
+        p[k] = cK @ delta_p @ ck_h
+        w[k] = cK @ delta_w @ ck_h
+        if check_residual:
+            # Density-matrix Liouville identity: (E_K - E_k) dP_mn = d*[(f_m - f_n) H1_mn - (e_m f_m - e_n f_n) S1_mn].
+            sk0, sK0 = g.ints.s[k], g.ints.s[K]
+            lhs = g.h[K] @ p[k] @ sk0 - sK0 @ p[k] @ g.h[k]
+            rhs_eq = sK0 @ g.p[K] @ h[k] - h[k] @ g.p[k] @ sk0 - sK0 @ g.w[K] @ s[k] + s[k] @ g.w[k] @ sk0
+            residual = max(residual, float(np.max(abs(cK.conj().T @ (lhs - rhs_eq) @ ck))))
+    return p, w, residual
+
+
+def sternheimer(ground, partner, h, s, *, dmu=0., check_residual=False):
     """Projected forward and adjoint solves; the occupied gauge is eliminated in P and W."""
+    if getattr(ground, "metallic", False):
+        return metallic_sternheimer(ground, partner, h, s, dmu=dmu, check_residual=check_residual)
     g = ground
     p = np.empty_like(h)
     w = np.empty_like(h)
@@ -77,6 +121,7 @@ class _Source:
     basis_density: np.ndarray
     ionic: np.ndarray
     core: object
+    basis_charge: object = None
 
 
 class _RealSpace:
@@ -111,6 +156,8 @@ class WaveVector:
         self.symmetry_basis = symmetry_basis or self.integrals.enabled
         self.symmetry_derivatives = symmetry_derivatives
         self.symmetry_info = {}
+        if self.symmetry_basis and getattr(ground, "metallic", False):
+            raise ValueError("symmetry_basis requires an insulating ground state; use symmetry=True for metals")
         if self.symmetry_basis or symmetry_derivatives:
             if ground.nspin != 1:
                 raise ValueError("Symmetry-adapted DFPT requires scalar nspin=1")
@@ -149,20 +196,60 @@ class WaveVector:
         g = self.g
         return np.array([g.grid.density(block, g.weights, self.q, real=real) for block in g.charge_matrix(dp)])
 
-    def normalize_response(self, density):
+    @property
+    def _allows_spin_charge_transfer(self):
+        g = self.g
+        return bool(getattr(g, "metallic", False) and g.nchannels == 2 and getattr(g, "shared_fermi", False)
+                    and np.max(abs(self.q)) < 1e-12)
+
+    def _dp_charge(self, dp):
+        if not self._allows_spin_charge_transfer:
+            return None
+        g = self.g
+        blocks = g.split(dp) if dp.ndim == 3 else dp
+        return np.array([np.sum(g.weights*np.einsum("kab,kba->k", g.ints.s, block)) for block in blocks])
+
+    def normalize_response(self, density, *, analytic_charge=None):
         if self.g.nchannels == 1 and density.ndim == 1:
-            return self.normalize_response(density[None])[0]
+            return self.normalize_response(density[None], analytic_charge=analytic_charge)[0]
         result = np.empty_like(density)
         for i, ch in enumerate(self.g.channels):
             result[i] = ch.norm*density[i]
             if ch.ne and np.max(abs(self.q)) < 1e-12:
-                result[i] -= ch.rho*(self.g.dv*result[i].sum()/ch.ne)
+                dq = 0. if analytic_charge is None else analytic_charge[i]
+                result[i] -= ch.rho*((self.g.dv*result[i].sum() - dq)/ch.ne)
         return result
 
-    def _solve_channels(self, h, s, *, check=False):
-        results = [sternheimer(ch, self.partner, block, s, check_residual=check)
-                   for ch, block in zip(self.g.channels, h)]
+    def _chemical_potential_shift(self, h, s):
+        g = self.g
+        if not getattr(g, "metallic", False) or np.max(abs(self.q)) >= 1e-12:
+            return [0.]*g.nchannels
+        zero_s = s is self._zero_overlap
+        shifts = []
+        for ch, block in zip(g.channels, h):
+            de = np.einsum("kan,kab,kbn->kn", ch.c.conj(), block, ch.c, optimize=True)
+            if not zero_s:
+                de = de - ch.e*np.einsum("kan,kab,kbn->kn", ch.c.conj(), s, ch.c, optimize=True)
+            shifts.append(de)
+        if getattr(g, "shared_fermi", True):
+            num = sum(ch.degeneracy*np.sum(g.weights[:, None]*ch.df_de*de) for ch, de in zip(g.channels, shifts))
+            den = sum(ch.degeneracy*np.sum(g.weights[:, None]*ch.df_de) for ch in g.channels)
+            dmu = num/den if abs(den) > 1e-14 else 0.
+            return [dmu]*g.nchannels
+        out = []
+        for ch, de in zip(g.channels, shifts):
+            den = np.sum(g.weights[:, None]*ch.df_de)
+            out.append(np.sum(g.weights[:, None]*ch.df_de*de)/den if abs(den) > 1e-14 else 0.)
+        return out
+
+    def _solve_channels(self, h, s, *, check=False, return_dmu=False):
+        dmu = self._chemical_potential_shift(h, s)
+        results = [sternheimer(ch, self.partner, block, s, dmu=mu, check_residual=check)
+                   for ch, block, mu in zip(self.g.channels, h, dmu)]
         dp, dw, residual = zip(*results)
+        if return_dmu:
+            packed_dmu = dmu[0] if self.g.nchannels == 1 else np.asarray(dmu)
+            return np.stack(dp), np.stack(dw), max(residual), packed_dmu
         return np.stack(dp), np.stack(dw), max(residual)
 
     def project_field(self, field):
@@ -213,7 +300,7 @@ class WaveVector:
         return np.zeros_like(self.g.ints.s)
 
     def _induced(self, dp, exchange, *, real=False, fock=None):
-        dn = self.normalize_response(self.density(dp, real=real))
+        dn = self.normalize_response(self.density(dp, real=real), analytic_charge=self._dp_charge(dp))
         _, induced = self.response_potential(dn, 0., 0., real=real)
         if exchange is not None:
             if fock is None:
@@ -332,10 +419,12 @@ class WaveVector:
             total, external = self.exchange.explicit(atom, axis)
             moving[0] += external
             fixed += total - external
-        n0 = self.normalize_response(basis_density)
+        basis_charge = (np.array([np.sum(g.weights*np.einsum("kab,kba->k", s, ch.p)) for ch in g.channels])
+                        if self._allows_spin_charge_transfer else None)
+        n0 = self.normalize_response(basis_density, analytic_charge=basis_charge)
         _, b0 = self.response_potential(n0, ionic, fixed, dc)
         rhs, _, _ = self._solve_channels(moving+b0, s)
-        return _Source(rhs, s, moving, fixed, basis_density, ionic, dc)
+        return _Source(rhs, s, moving, fixed, basis_density, ionic, dc, basis_charge)
 
     def _finish(self, atom, axis, source, tol, initial=None):
         g = self.g
@@ -343,18 +432,33 @@ class WaveVector:
             dp, fock, iterations = self._screen(source.rhs, tol, atom, axis, initial)
         except RuntimeError as error:
             raise RuntimeError(f"Screening failed for atom {atom}, direction {axis}: {error}") from error
-        n = self.normalize_response(source.basis_density + self.density(dp))
+        dp_charge = self._dp_charge(dp)
+        total_charge = (source.basis_charge + dp_charge) if self._allows_spin_charge_transfer else None
+        n = self.normalize_response(source.basis_density + self.density(dp), analytic_charge=total_charge)
         field, b = self.response_potential(n, source.ionic, source.fixed, source.core)
         if fock is not None:
             b[0] += fock
-        updated, dw, eq_error = self._solve_channels(source.moving + b, source.overlap, check=True)
+        updated, dw, eq_error, dmu = self._solve_channels(
+            source.moving + b, source.overlap, check=True, return_dmu=True)
         dm_error = np.max(abs(updated-dp))
-        n_error = np.max(abs(self.normalize_response(self.density(updated-dp))))
+        n_error = np.max(abs(self.normalize_response(
+            self.density(updated-dp), analytic_charge=self._dp_charge(updated-dp))))
         if dm_error > 5*tol*(1+np.linalg.norm(dp)) or n_error > 5*tol*(1+np.linalg.norm(n)):
             raise RuntimeError(f"Inconsistent density response: max |ΔP|={dm_error}, max |Δn|={n_error}")
-        if eq_error > max(5*tol, 20*g.ks_error)*(1+np.linalg.norm(source.moving+b)):
+        scale = 1 + np.linalg.norm(source.moving+b) + (np.linalg.norm(dp) if getattr(g, "metallic", False) else 0.)
+        if eq_error > max(5*tol, 20*g.ks_error)*scale:
             raise RuntimeError(f"Projected Sternheimer residual {eq_error:.3g} Ry/Bohr exceeds the ground-state accuracy")
-        vertex = [ch.c[self.partner].conj().transpose(0, 2, 1) @ block @ ch.c
-                  for ch, block in zip(g.channels, b)]
+        mask = g.ints.atoms == atom
+        ds_ket = g.ints.lift(g.ints.ds[self.partner, axis]*mask[None, :])
+        ds_bra = -g.ints.lift(g.ints.ds[:, axis]*mask[:, None])
+        vertex, pulay = [], []
+        for ch, block, mov in zip(g.channels, b, source.moving):
+            cK_h = ch.c[self.partner].conj().transpose(0, 2, 1)
+            vertex.append(cK_h @ block @ ch.c)
+            pulay.append(
+                cK_h @ (block + mov) @ ch.c
+                - (cK_h @ ds_bra @ ch.c)*ch.e[:, None, :]
+                - ch.e[self.partner, :, None]*(cK_h @ ds_ket @ ch.c)
+            )
         return Response(g.pack(vertex), g.pack(dp), g.pack(dw), g.pack(n), g.pack(field),
-                        iterations, n_error, dm_error, eq_error)
+                        iterations, n_error, dm_error, eq_error, g.pack(pulay), dmu, total_charge)
