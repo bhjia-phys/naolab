@@ -101,6 +101,19 @@ class MeshTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             Symmetry(g, basis, domain, 1)
 
+    def test_fft_filter_precedes_k_reduction(self):
+        # Diamond has fractional translations and rotations mixing lattice axes.
+        g = System(ROOT/"dft/examples/si")
+        basis = load_orbitals(g.orbitals)
+        for mesh, nspatial, nk in (((32, 32, 32), 12, 2), ((31, 31, 31), 6, 2),
+                                   ((32, 32, 36), 4, 3), ((31, 33, 35), 1, 4)):
+            g.mesh = mesh
+            sym = Symmetry(g, basis, GridDomain(mesh), 1)
+            self.assertEqual((len(sym.spatial), len(sym.reps)), (nspatial, nk))
+            for op in sym.ops:
+                self.assertFalse(np.any((np.array(mesh)[:, None]*op.w) % mesh))
+                np.testing.assert_allclose(mesh*op.t, np.rint(mesh*op.t), atol=1.e-7, rtol=0.)
+
     def test_spin(self):
         with TemporaryDirectory() as tmp:
             for name in ("h3", "h3-y", "si-soc"):

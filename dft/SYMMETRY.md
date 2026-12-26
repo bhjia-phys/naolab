@@ -16,7 +16,7 @@ W\tau_i+t=\tau_{p_i}+n_i,\qquad
 k'=(-1)^a W^{-T} k \pmod{\mathbb Z^3}.
 $$
 
-[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代用全部操作投影[密度](src/density.py)，包括原子分数平移。MPI 用 `Alltoallv` 在各自的实空间分片间交换格点。最后以极矢量规则平均原子力。
+[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代把[密度](src/density.py)投影到相容群的不变空间，最后以极矢量规则平均原子力。
 
 [原子旋转矩阵](../symbasis/group.py) $O_i(Q)$ 是各径向通道的实球谐旋转矩阵按轨道顺序排列的直和。在胞相位约定下，跨胞相位取目标波矢
 
@@ -37,6 +37,39 @@ $$
 共线磁性体系还要按操作交换通道。原生交换矩阵与交换力共用这项变换。若每个 $k$ 都满足 $2k\in\mathbb Z^3$，标量和共线操作 $g$ 与 $g\mathcal T$ 的目标相同，在同一通道映射下合并成对 $\operatorname{Re}P$ 的一次实旋转。目标点的 Bloch 相位为 $\pm1$，预先并入稀疏矩阵。恒等操作直接取行，并从稀疏旋转中去除不同径向通道间的精确零。单进程也能省去这些计算，此时 $L$ 覆盖全部轨道。
 
 返回值的波矢、权重、轨道、占据、能量和可选的 XC 对角元沿用输入顺序。`irreducible_indices` 给出代表点在全网格的下标，`k_to_irreducible` 把每个原始点映射到代表点列表中的位置，`irreducible_weights` 为各星的总权重。索引从零开始。
+
+## 实空间格点与分数平移
+
+设 $D=\operatorname{diag}(N_x,N_y,N_z)$，格点 $i$ 的分数坐标为 $D^{-1}i$。操作 $g=(W,t)$ 在三维周期网格上给出精确置换的条件为
+
+$$
+i'=DWD^{-1}i+Dt\pmod{D\mathbb Z^3},\qquad
+DWD^{-1}\in\mathbb Z^{3\times3},\quad Dt\in\mathbb Z^3.
+$$
+
+[mesh_action](../symbasis/group.py) 逐项检查 $N_iW_{ij}$ 能否被 $N_j$ 整除，并要求 $Dt$ 到最近整数的最大偏差不超过 $10^{-7}$ 个格距。例如，交换 $x,y$ 需要 $N_x=N_y$，沿 $z$ 的半胞平移需要 $N_z$ 为偶数。[mesh_operations](../symbasis/group.py) 在划分 $k$ 星前跳过不相容的整个操作，无需改变网格或插值。原子、加权 $k$ 点和实空间格点共用筛选结果。绕过筛选直接传入不相容操作时，[格点映射](../symbasis/grid.py)会报错。
+
+在 [ABACUS 的 LiRh 算例](https://github.com/deepmodeling/abacus-develop/tree/ea41df92d92cc0d2ddf1d4b2903a8e80ec6b0a4d/tests/integrate/110_PW_SY_symmetry_LiRh)中，斜原胞的镜面操作 $x'=-x+z$ 给出 $i'_x=-i_x+(N_x/N_z)i_z$。即使 $t=0$，在 $15\times25\times27$ 网格上，$i_z=1$ 仍会引入 $5/9$ 个格距的偏移。改用 $27^3$ 后，此操作精确落回格点。这个例子也说明判断相容性需要用当前晶格基下的旋转矩阵。
+
+标量电荷以及不交换自旋通道的共线密度在同一格点轨道 $\mathcal O_i$ 内取均值。由轨道与稳定子的关系，每个不同的像在群求和中出现相同次数。
+
+$$
+(\mathcal P\rho)_i=\frac{1}{|G|}\sum_{g\in G}\rho_{g^{-1}i}
+=\frac{1}{|\mathcal O_i|}\sum_{j\in\mathcal O_i}\rho_j .
+$$
+
+[ChargeOrbits](../symbasis/charge.py) 首次投影时按轨道分组并缓存。若 $xy$ 平面与 $z$ 轴互不混合，展平后的目标下标为 $N_z\pi_{xy}(i_x,i_y)+\pi_z(i_z)$。建表时可以分开计算两个置换，密度本身仍是一般的三维函数。沿坐标轴的纯平移可先按子周期取模。混合三个方向的旋转直接分块计算三维索引。
+
+[OpenMP](../pybind11/symmetry/grid.cpp) 在线程间分配互不重叠的轨道。MPI 沿 $x$ 分片，对跨进程的轨道，各进程将一个局部和发给持有最小全局下标的进程，再收回均值。所有轨道都在本地时，建表后的投影无需 MPI 通信。旋量和需要交换通道的共线密度沿用逐操作的格点置换与自旋变换。
+
+在同一张相容网格上，取 $\tilde\rho_h=\sum_i\rho_i e^{-2\pi i h^T D^{-1}i}$，实空间置换在倒空间等价于
+
+$$
+\widetilde{(g\rho)}_h=e^{-2\pi i h^T t}\,
+\tilde\rho_{W^Th\bmod D\mathbb Z^3}.
+$$
+
+该等价关系也适用于螺旋轴和滑移面。[数值对照](../symbasis/test/test_grid.py)使用全部离散傅里叶分量。若倒空间另有平面波截断，应在两端保留相同且对旋转封闭的频率集合再比较。对于不相容的网格，强行取整可能破坏群乘法，重复投影也可能改变密度。需要保留更多操作时，可选择相容的 FFT 网格。
 
 ## 磁群与 SOC
 

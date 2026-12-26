@@ -95,6 +95,16 @@ class Operation:
         return value
 
 
+def mesh_action(mesh, w, t):
+    """Return the integer grid rotation and shift, or None if no permutation exists."""
+    mesh = np.asarray(mesh)
+    scaled = mesh[:, None]*w
+    shift = mesh*t
+    if np.any(scaled % mesh) or np.max(abs(shift-np.rint(shift))) > 1.e-7:
+        return None
+    return (scaled//mesh).astype(int, copy=False), np.rint(shift).astype(int)
+
+
 def mesh_operations(g, basis, candidates, tol):
     """Intersect the crystal group with the weighted k mesh and the FFT mesh."""
     frac = g.sites @ np.linalg.inv(g.lattice)
@@ -105,7 +115,7 @@ def mesh_operations(g, basis, candidates, tol):
     rotations = {}
     spinor = getattr(g, "spinor", False)
     for w, t, anti, flip in candidates:
-        if np.any((mesh[:, None]*w) % mesh) or np.max(abs(t*mesh-np.rint(t*mesh))) > 1.e-7:
+        if mesh_action(mesh, w, t) is None:
             continue
         image = (-1 if anti else 1)*g.k @ np.linalg.inv(w)
         indices = _permutation(points, image, 1.e-8)

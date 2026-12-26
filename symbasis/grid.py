@@ -1,7 +1,16 @@
 """Density maps and their potential adjoints on symmetry-related FFT points."""
 import numpy as np
 
+from .group import mesh_action
 from .pairs import pair_windows, window_slabs
+
+
+def grid_action(mesh, op):
+    """Exact integer affine map on a commensurate real-space mesh."""
+    action = mesh_action(mesh, op.w, op.t)
+    if action is None:
+        raise ValueError("Expected operations preserving the FFT grid")
+    return action
 
 
 def _priority(indices):
@@ -39,11 +48,10 @@ class GridOrbits:
         self.move = np.empty_like(points)
         self.phase = np.empty(len(points), complex)
         for i, op in enumerate(operations):
-            shift = mesh*op.t
-            if op.anti or np.any((mesh[:, None]*op.w) % mesh) or not np.allclose(
-                    shift, np.rint(shift), atol=1.e-7, rtol=0.):
+            if op.anti:
                 raise ValueError("Expected unitary operations preserving the FFT grid")
-            raw = ((mesh[:, None]*op.w)//mesh) @ xyz + np.rint(shift).astype(int)[:, None]
+            linear, shift = grid_action(mesh, op)
+            raw = linear @ xyz + shift[:, None]
             dest = np.ravel_multi_index(tuple(raw % mesh[:, None]), mesh)
             key = _priority(dest) if domain.size > 1 else dest
             choose = key < priority if i else np.ones(len(points), bool)

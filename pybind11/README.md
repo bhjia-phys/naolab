@@ -2,6 +2,8 @@
 
 [GW 和 BSE 绑定的编译、接口与小体系验收](../lr-mbpt/BSE.md) 使用同一份构建入口和测试目录。启用 `PYLRI_BSE_ELPA=ON` 后，可以从本地 BLACS 矩阵块直接求解 TDA 和完整 BSE。用 `pylri.mbpt.distributed_bse` 查询构建结果。
 
+同一构建入口还安装独立的 [`_naolab_grid.GridGroups`](symmetry/grid.cpp)，用于 [SCF 标量密度对称化](../dft/SYMMETRY.md#实空间格点与分数平移)。原生模块只依赖 pybind11 和 OpenMP，按本地格点分组计算部分和、展开均值或一次完成平均。MPI 通信由 [symbasis](../symbasis/charge.py) 负责。未安装该扩展时，格点平均回退到 NumPy。
+
 `RIExchange`、`RIExchange.from_files` 和 `PeriodicRIExchange` 均支持 `backend="libri"`（默认）和 `backend="gdla"`。设备另用 `device="cpu"` 或 `"cuda"` 选择。两个后端都可计算基态交换应力，Γ 点接口还可计算两个独立密度的交换力。[LibGDLA 编译、双密度力、应力约定和 CPU/GPU 实测](LIBGDLA.md)
 
 `RIExchange` 计算闭壳层 singlet TDA 的实数 Γ 点交换项。默认后端对每个固定几何和 Coulomb 核建立一个原生 `RI::Exx<int,int,3,double>`。计算不同向量时复用已经传入后端的 $C,V$，每次只更新 AO 跃迁密度并计算一次交换收缩。Python 不储存四指标双电子积分。

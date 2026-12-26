@@ -1,6 +1,8 @@
 """Mesh-preserving space-group operations for LCAO self-consistency."""
 import numpy as np
 
+from symbasis.charge import ChargeOrbits
+from symbasis.grid import grid_action
 from symbasis.group import mesh_operations, project_forces, stars
 
 
@@ -48,8 +50,7 @@ class _GridMap:
         sx = domain.real_slice[0]
         start, stop = np.array([sx.start, sx.stop])*np.prod(mesh[1:])
         xyz = np.array(np.unravel_index(np.arange(start, stop), mesh))
-        linear = (mesh[:, None]*op.w)//mesh
-        shift = np.rint(op.t*mesh).astype(int)
+        linear, shift = grid_action(mesh, op)
         dest = (linear @ xyz + shift[:, None]) % mesh[:, None]
         index = np.ravel_multi_index(dest, mesh)
         self.comm = domain.comm
@@ -161,9 +162,19 @@ class Symmetry:
                 self.spatial[key] = op, np.zeros((g.nspin, g.nspin))
             _, action = self.spatial[key]
             action += op.field_map(g.nspin)
+        # A trivial channel action makes the group average a uniform mean
+        # over distinct points, even when their stabilizers are nontrivial.
+        self.scalar_fields = not g.spinor and not any(op.flip for op in self.ops)
+        self.charge_orbits = None
 
     def fields(self, rho):
         """Project representative-weighted charge onto invariant real-grid fields."""
+        if self.scalar_fields:
+            if len(self.spatial) == 1:
+                return rho.copy()
+            if self.charge_orbits is None:
+                self.charge_orbits = ChargeOrbits(self.domain, [op for op, _ in self.spatial.values()])
+            return self.charge_orbits.project(rho)
         flat = np.ascontiguousarray(rho).reshape(len(rho), -1)
         out = np.zeros_like(flat)
         # All ranks make the same caching decision, including uneven slabs.
