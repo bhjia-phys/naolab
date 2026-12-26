@@ -7,6 +7,8 @@
 .venv/bin/python -m unittest dft.test.test_symmetry
 ```
 
+`run_scf` 的 `symmetry_tol` 指定空间群搜索的长度容差，默认 $10^{-6}$ Bohr。二阶有限位移在每次超胞 SCF 中将该容差限制在位移幅度的百分之一以内，避免把微小畸变当成平衡结构。
+
 [Symmetry](src/symmetry.py) 保留置换整个加权 $k$ 网格且精确置换 FFT 网格的操作。偏移、非等权重、各向异性的网格或不相容的分数平移可能降低有效对称性。使用列向量约定，$W$ 为分数坐标旋转，$Q=A^T W A^{-T}$，晶格矩阵 $A$ 每行一个基矢。$a=1$ 表示反幺正操作。
 
 $$

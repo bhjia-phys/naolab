@@ -204,6 +204,19 @@ $$
 
 混合方向的重建与逐分量差分在有限步长下有 $O(h^2)$ 的截断差异。建议对照两档步长，并收紧 SCF 和 RI 筛选阈值检查噪声。单独的 `fd.derivative(cell, i, j)` 始终求指定方向，只合并该方向的等价正负构型。
 
+### 每次超胞 SCF 内的约化
+
+独立开关 `scf_symmetry=True` 或 `--scf-symmetry` 让 [DFT](../dft/SYMMETRY.md) 从每个实际构型重新确定空间群、不可约 $k$ 点和原生 RI 交换块。仅支持标量闭壳层。SCF 返回完整网格上的势、重叠和 Fock 矩阵，用于原有的交叉重叠投影。选择 `low_rank_exchange="all"` 时，低秩路径在代表 $k$ 点生成矩阵，不经过原生交换块。
+
+三个选项默认都关闭。需要同时使用时可写
+
+```python
+fd = FiniteDisplacements(ground, q, symmetry_directions=True, scf_symmetry=True)
+print(fd.planned_scf_count)
+```
+
+`fd.scf_kpoints` 按执行顺序记录每个 SCF 的不可约 $k$ 点数。`fd.scf_exchange_blocks` 记录原生交换的 (实际块数, 全部块数)。没有启用相应约化时列表为空。`calculate` 和命令行输出中保留同名数组。内部约化不改变位移构型数，在仅有一个超胞 $k$ 点或剩余空间操作很少时，建议单独比较耗时。
+
 ### 杂化泛函和数值验收
 
 对闭壳层 PBE0，位移 SCF 继承原胞的交换比例、辅助基、径向网格和 RI 筛选设置。用移动 AO 的重叠 $S(u,u)$ 和交叉重叠 $S(u,0)$ 得到 $T=S(u,u)^{-1}S(u,0)$。在各超胞 $k$ 点对 $T^\dagger F(u)T-F(0)$ 解折叠，并乘回 $N$，这一项与局域势及 KB 的变化一起求差分。$F(u)$ 含交换比例。只有实际移动的 AO 列需要计算交叉重叠。此处的投影与一阶 DFPT 中扣除外侧轨道导数的约定一致。

@@ -68,12 +68,15 @@ class _Pulay:
 
 class _Orbitals:
     """Distributed grid projections and k-parallel generalized diagonalization."""
-    def __init__(self, g, domain, comm, device, *, symmetry_basis=False, integrals=Integrals()):
+    def __init__(self, g, domain, comm, device, *, symmetry_basis=False, integrals=Integrals(),
+                 symmetry_tol=1.e-6):
         self.g, self.domain, self.comm = g, domain, comm
         basis = load_orbitals(g.orbitals)
         self.sym = None
         if g.symmetry != -1:
-            self.sym = Symmetry(g, basis, domain, g.symmetry)
+            if not 0 < symmetry_tol < np.inf:
+                raise ValueError("Expected a positive finite symmetry tolerance")
+            self.sym = Symmetry(g, basis, domain, g.symmetry, tol=symmetry_tol)
             g.k, g.weights = g.k[self.sym.reps], self.sym.star_weights
         self.grid = GridIntegrator(g.lattice, g.sites, g.species, basis, g.mesh,
                                    device=device, grid_slice=domain.real_slice)
@@ -165,7 +168,7 @@ class _Orbitals:
 def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project_vxc=False, forces=None,
             exx_backend="libri", low_rank_exchange="off", symmetry=None, exx_symmetry_realspace=None,
             initial_density=None, return_potential=False, symmetry_basis=False,
-            symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024):
+            symmetry_grid="ao", symmetry_exchange="ao", symmetry_memory_mib=1024, symmetry_tol=1.e-6):
     """Run a neutral LDA/PBE, HF, PBE0 or HSE SCF from ABACUS input files.
 
     FFTs and Gint use local slabs. With device='cuda' Gint runs on the GPU.
@@ -188,6 +191,7 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
     low_rank_exchange="force" uses CPU density factors only at convergence.
     "all" also applies exchange matrices on factors during SCF.
     symmetry overrides INPUT (-1 off, 0 time reversal, 1 space group).
+    symmetry_tol sets the space-group search tolerance in Bohr.
     Set exx_symmetry_realspace=True with symmetry=1 to select native K(R) sectors.
     symmetry_basis uses the unitary little group inside each scalar representative.
     It selects symmetry=1 when no symmetry override is given.
@@ -230,7 +234,8 @@ def run_scf(case, *, comm=None, device="cpu", libxc=None, verbose=False, project
         g.cal_force = forces
     domain = GridDomain(g.mesh, comm if comm.size > 1 else None)
     fft = FourierGrid(g.mesh, g.lattice, g.cutoff, np.zeros(3), domain=domain)
-    orbitals = _Orbitals(g, domain, comm, device, symmetry_basis=symmetry_basis, integrals=options)
+    orbitals = _Orbitals(g, domain, comm, device, symmetry_basis=symmetry_basis, integrals=options,
+                         symmetry_tol=symmetry_tol)
     sym = orbitals.sym
     if sym and verbose and not comm.rank:
         print(f"Symmetry: {len(sym.ops)} operations, {len(g.k)}/{len(sym.k)} irreducible k points")

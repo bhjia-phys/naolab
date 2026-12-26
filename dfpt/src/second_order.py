@@ -11,6 +11,7 @@ from scipy.constants import angstrom, physical_constants
 
 from abacus_io import read_upf_header, save_result
 from ao.two_center import bloch_block
+from linalg.parallel import get_comm, root_call
 from periodic.images import image_phases
 from periodic.mesh import k_partners
 from ri.options import add_low_rank_argument
@@ -34,10 +35,11 @@ class FiniteDisplacements:
     mesh may be finer. step is a Cartesian displacement in Bohr.
     symmetry reuses signed Cartesian stencils. symmetry_directions includes
     that reduction and spans the Hessian with rotated Cartesian derivatives.
+    scf_symmetry finds the residual space group of each actual supercell.
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
-                 mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False):
+                 mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False, scf_symmetry=False):
         self.g = g = ground
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
@@ -62,6 +64,11 @@ class FiniteDisplacements:
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
         self.sites = self.sc.sites.reshape(n, -1, 3)
         self.step = float(step)
+        if scf_symmetry and g.nspin != 1:
+            raise ValueError("Displaced SCF symmetry requires nspin=1")
+        self.scf_symmetry = scf_symmetry
+        self.scf_kpoints = []
+        self.scf_exchange_blocks = []
         self.scf_count = 0
         self._undistorted = None
         # Use the same initial valence density for both signs. The three
@@ -74,12 +81,15 @@ class FiniteDisplacements:
         weights = np.bincount(group, weights=g.weights)
         self.kpt = f"K_POINTS\n{len(k)}\nDirect\n" + _rows(np.column_stack((k, weights)))
         # run_scf also solves for the first empty band to check the gap.
-        controls = dict(basis_type="lcao", dft_functional=g.functional, symmetry=-1, nspin=g.nspin,
+        controls = dict(basis_type="lcao", dft_functional=g.functional, nspin=g.nspin,
+                        symmetry=1 if scf_symmetry else -1,
                         smearing_method="fixed", nbands=max(g.counts)*n, ecutrho=g.cutoff,
                         pseudo_rcut=g.rcut, scf_thr=scf_tol, scf_nmax=maxiter, mixing_beta=mixing)
         controls.update(zip(("nx", "ny", "nz"), rep*g.mesh))
         if g.functional == "pbe0":
             controls["exx_fock_alpha"] = g.alpha
+            if scf_symmetry and g.alpha and g.low_rank_exchange != "all":
+                controls["exx_symmetry_realspace"] = 1
             # Carry the resolved RI tables and screening into every refit.
             for key in ("lcao_ecut", "lcao_dr", "lcao_dk", "lcao_rmax", "exx_singularity_correction",
                         "exx_pca_threshold", "exx_cs_inv_thr", "exx_ccp_rmesh_times",
@@ -114,9 +124,17 @@ class FiniteDisplacements:
             case = Path(tmp)
             for name, content in (("INPUT", self.inputs), ("KPT", self.kpt), ("STRU", stru)):
                 (case/name).write_text(content)
+            # Discover the subgroup of this STRU, including possible supercell
+            # translations. Keep the search tolerance below the displacement.
+            amplitude = np.max(abs(u))
+            tol = min(1.e-6, .01*(amplitude or self.step))
             state = run_scf(case, libxc=g.libxc, initial_density=self.initial, return_potential=True,
-                            low_rank_exchange=g.low_rank_exchange)
+                            low_rank_exchange=g.low_rank_exchange, symmetry_tol=tol)
         self.scf_count += 1
+        if self.scf_symmetry:
+            self.scf_kpoints.append(len(state["irreducible_indices"]))
+            if "exchange_blocks" in state:
+                self.scf_exchange_blocks.append((state["irreducible_exchange_blocks"], state["exchange_blocks"]))
         if not state["converged"]:
             raise RuntimeError(f"Displaced SCF failed at indices {np.argwhere(u).tolist()}, "
                                f"residual {state['residual']:.3g}")
@@ -387,7 +405,9 @@ def calculate(ground, responses, **options):
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
                 supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count,
-                symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions)
+                symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions,
+                scf_symmetry=fd.scf_symmetry, scf_kpoints=np.array(fd.scf_kpoints, int),
+                scf_exchange_blocks=np.array(fd.scf_exchange_blocks, int).reshape(-1, 2))
 
 
 def main():
@@ -401,6 +421,8 @@ def main():
     parser.add_argument("--symmetry", action="store_true", help="Reuse symmetry-equivalent scalar displacements")
     parser.add_argument("--symmetry-directions", action="store_true",
                         help="Also span Cartesian derivative pairs with rotated directions")
+    parser.add_argument("--scf-symmetry", action="store_true",
+                        help="Reduce k points and native exchange blocks within each scalar supercell SCF")
     parser.add_argument("--libxc")
     add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
@@ -414,9 +436,11 @@ def main():
 
     result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol,
                        max_cells=args.max_cells, symmetry=args.symmetry,
-                       symmetry_directions=args.symmetry_directions)
-    save_result(args.output, result)
-    print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
+                       symmetry_directions=args.symmetry_directions, scf_symmetry=args.scf_symmetry)
+    comm = get_comm()
+    root_call(comm, lambda: save_result(args.output, result))
+    if not comm.rank:
+        print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
 
 
 if __name__ == "__main__":
