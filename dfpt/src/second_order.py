@@ -15,6 +15,7 @@ from periodic.images import image_phases
 from periodic.mesh import k_partners
 from ri.options import add_low_rank_argument
 from dft import run_scf
+from .displacements import DisplacementPlan
 from .ground import GroundState
 from .phonons import Supercell, inverse_sqrt_mass
 
@@ -34,7 +35,7 @@ class FiniteDisplacements:
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
-                 mixing=.4, max_cells=64):
+                 mixing=.4, max_cells=64, symmetry=False):
         self.g = g = ground
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
@@ -54,6 +55,7 @@ class FiniteDisplacements:
         self.plus = np.array([k_partners(q, np.ones(n)/n, t) for t in q])
         self.partner = np.array([k_partners(g.k, g.weights, t) for t in q])
         self.sc = Supercell(g, rep)
+        self.plan = DisplacementPlan(self.sc, q, self.partner, symmetry)
         self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
         self.sites = self.sc.sites.reshape(n, -1, 3)
@@ -229,20 +231,40 @@ class FiniteDisplacements:
 
         i and j are 3*atom+axis. Leading index is total transfer t = q+q'.
         """
-        h = self.step
         nc, nat, _ = self.sites.shape
         if not (0 <= cell < nc and 0 <= i < 3*nat and 0 <= j < 3*nat):
             raise IndexError("Cell or Cartesian coordinate out of range")
-        u = np.zeros_like(self.sites)
-        v = np.zeros_like(u)
-        u.reshape(nc, -1)[cell, i] = h
-        if cell == 0 and i == j:
-            plus, minus = self.potential_change(u), self.potential_change(-u)
-            return (plus+minus)/h**2, (plus-minus)/(2*h)
-        v.reshape(nc, -1)[0, j] = h
-        mixed = (self.potential_change(u+v) + self.potential_change(-u-v)
-                 - self.potential_change(u-v) - self.potential_change(v-u))
-        return mixed/(4*h**2), None
+        return self._evaluate(self.plan.stencil((cell, i, j)))
+
+    @property
+    def planned_scf_count(self):
+        """Number of supercell solves for one complete Hessian, including equilibrium."""
+        return 1 + sum(len(stencil.samples) for stencil in self.plan)
+
+    def _evaluate(self, stencil):
+        cell, i, j = stencil.pair
+        diagonal = cell == 0 and i == j
+        h = self.step
+        second = first = None
+        for (s, t), images in stencil.samples:
+            u = np.zeros_like(self.sites)
+            flat = u.reshape(len(self.cells), -1)
+            flat[cell, i] = s*h
+            if not diagonal:
+                flat[0, j] = t*h
+            value = self.potential_change(u)
+            if second is None:
+                second = np.zeros_like(value)
+                if diagonal:
+                    first = np.zeros_like(value)
+            for (a, b), move in images.items():
+                block = self.plan.rotate(value, move)
+                second += (a*b)*block
+                if diagonal:
+                    first += a*block
+        if diagonal:
+            return second/h**2, first/(2*h)
+        return second/(4*h**2), None
 
     def check_response(self, i, d):
         """Require the same equilibrium state and k partners for the two phonon legs."""
@@ -261,7 +283,7 @@ class FiniteDisplacements:
         """Return D2[q,q',i,j,...] and D_fd[q,i,...] in Ry/Bohr² and Ry/Bohr."""
         n, m = len(self.q), 3*len(self.g.sites)
         tail = (*self.g.e.shape, self.g.e.shape[-1])
-        first = np.empty((n, m, *tail), complex)
+        first = np.zeros((n, m, *tail), complex)
         return self._accumulate(tail, first=first), first
 
     def projected_modes(self, project, shape, omega2, eigenvectors, valid):
@@ -280,23 +302,26 @@ class FiniteDisplacements:
     def _accumulate(self, tail, *, first=None, project=None):
         n, m = len(self.q), 3*len(self.g.sites)
         second = np.zeros((n, n, m, m, *tail), complex)
-        for r, cell in enumerate(self.cells):
-            reverse = np.ravel_multi_index((-cell) % self.repeat, self.repeat)
-            for i in range(m):
-                # Exchange (R,i,j) with (-R,j,i) and translate to the reference cell.
-                for j in range(i + int(r > reverse), m):
-                    d2, d1 = self.derivative(r, i, j)
-                    if first is not None and d1 is not None:
-                        first[:, i] = d1
-                    if project is not None:
-                        d2 = np.stack([project(t, block) for t, block in zip(self.q, d2)])
-                        if d2.shape != (n, *tail):
-                            raise ValueError("Inconsistent projected derivative shape")
-                    term = self.phase[:, r].reshape(n, 1, *(1,)*len(tail))*d2[self.plus]
-                    if i == j and r == reverse:
-                        term *= .5
-                    second[:, :, i, j] += term
-                    second[:, :, j, i] += term.swapaxes(0, 1)
+        for stencil in self.plan:
+            d2, d1 = self._evaluate(stencil)
+            for move, outputs, linear in stencil.images:
+                if first is not None and linear:
+                    rotated = self.plan.rotate(d1, move)
+                    for i, weight in linear:
+                        first[:, i] += weight*rotated
+                block = self.plan.rotate(d2, move)
+                if project is not None:
+                    block = np.stack([project(t, v) for t, v in zip(self.q, block)])
+                    if block.shape != (n, *tail):
+                        raise ValueError("Inconsistent projected derivative shape")
+                for r, i, j, weight in outputs:
+                    # Exchange (R,i,j) with (-R,j,i) and translate back to cell zero.
+                    if i == j and r == self.plan.reverse[r]:
+                        weight *= .5
+                    for a in range(n):
+                        term = (weight*self.phase[a, r])*block[self.plus[a]]
+                        second[a, :, i, j] += term
+                        second[:, a, j, i] += term
         return second
 
 
@@ -370,6 +395,7 @@ def main():
     parser.add_argument("--step", type=float, default=DEFAULT_STEP, help="Displacement in Bohr")
     parser.add_argument("--scf-tol", type=float, default=1e-11)
     parser.add_argument("--max-cells", type=int, default=64)
+    parser.add_argument("--symmetry", action="store_true", help="Reuse symmetry-equivalent scalar displacements")
     parser.add_argument("--libxc")
     add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
@@ -381,7 +407,8 @@ def main():
             with np.load(path, allow_pickle=False) as data:
                 yield data
 
-    result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol, max_cells=args.max_cells)
+    result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol,
+                       max_cells=args.max_cells, symmetry=args.symmetry)
     save_result(args.output, result)
     print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
 

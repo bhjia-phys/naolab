@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from periodic.mesh import same_q
+from symbasis.bonds import periodic_rotation
 from symbasis.group import orbital_map, scalar_operations
 
 
@@ -40,11 +41,8 @@ def cell_operations(wave, cell, atom, axis, period=None):
             continue
         # A diagonal commensurate supercell can be larger than the primitive
         # translation kernel of q. Require a genuine automorphism of both tori.
-        scaled = op.w*repeat
-        if np.any(scaled % repeat[:, None]):
-            continue
-        w = scaled//repeat[:, None]
-        if period is not None and np.any((w*period) % period[:, None]):
+        w = periodic_rotation(op.w, repeat)
+        if w is None or (period is not None and periodic_rotation(w, period) is None):
             continue
         moved = (cell.cells @ op.w.T)[:, None, :] + op.shift
         for translation in cell.cells:
@@ -69,6 +67,11 @@ def _operations(g):
                            atol=1e-6, rtol=1e-6):
             raise ValueError("Ground-state density breaks crystal symmetry; disable DFPT symmetry")
         yield op
+
+
+def band_map(g, op):
+    """Full KS sewing matrix C(gk) B(k) = U(k) C(k), for a unitary operation."""
+    return np.linalg.solve(g.c[op.targets], orbital_map(op, g.k) @ g.c)
 
 
 def _seeds(little):
@@ -147,7 +150,7 @@ def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics):
         phi += d @ columns @ coeff
         # C(gk) T(k) = U(k) C(k). Keep both band maps, including arbitrary
         # phases and rotations in degenerate spaces at the two endpoints.
-        t = np.linalg.solve(g.c[op.targets], orbital_map(op, g.k) @ g.c)
+        t = band_map(g, op)
         left, right = t[partner], t.conj().swapaxes(-1, -2)
         for v, row, residual in zip(vertices, coeff, diagnostics[:, 1:]):
             rotated = left @ v @ right

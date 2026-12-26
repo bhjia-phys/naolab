@@ -182,6 +182,20 @@ $$
 
 质量和角频率取原子单位。`D2_Ry_per_bohr2[q,p,I,J,k,m,n]` 是未乘 $1/2$ 的 Hessian，`g2_Ry[q,p,nu,mu,k,m,n]` **已含 $1/2$**，任一模式被排除时置零。共线自旋在 $k$ 前另有自旋轴。`k_plus_q_qp[q,p,k]` 给出末态索引。`D_fd_Ry_per_bohr[q,I,k,m,n]` 来自同一批单坐标位移，供对照一阶 DFPT。内存接口 `dfpt.second_order.calculate(ground, responses, step=...)` 的 `responses` 依次提供各 $q$ 的 `dfpt.run.calculate` 结果，输出沿用此顺序。
 
+### 有限位移的对称性
+
+`FiniteDisplacements` 和 `calculate` 接受 `symmetry=True`，命令行使用 `--symmetry`。默认关闭。启用时要求标量闭壳层及 `spglib`，检查平衡密度、加权电子网格、FFT 网格和整个声子超胞的相容性。`fd.planned_scf_count` 给出从头计算完整 Hessian 需要的 SCF 次数，含一次零位移。`fd.scf_count` 统计实际执行次数。
+
+[位移计划](src/displacements.py)对整个有符号构型应用同一操作，同时处理两个求导指标的交换。此选项只用映到带符号笛卡尔轴的方向，保留原来的三点和四点差分。每个代表构型的局域势、KB 和 Fock 势差统一投影到平衡 KS 轨道。设 $t=q+p$，$B_g(k)$ 满足 $C(gk)B_g(k)=U_g(k)C(k)$。若旋转后要减去整胞平移 $L$ 使参考原子回到零胞，则势差矩阵按下式恢复
+
+$$
+M_{gu-L}(gt,gk)=e^{2\pi i (gt)\cdot L} B_g(k+t)M_u(t,k)B_g(k)^\dagger.
+$$
+
+这里 $gu-L$ 表示将整个旋转后的位移图样平移 $-L$。一次 SCF 覆盖所有 $t$，同一个操作置换电子和声子网格。还原按代表导数逐个进行，STE 可在每个像恢复后直接投影，无需所有位移构型的电子矩阵缓存。H₂ 的三点网格由 217 次 SCF 降至 42 次。
+
+### 杂化泛函和数值验收
+
 对闭壳层 PBE0，位移 SCF 继承原胞的交换比例、辅助基、径向网格和 RI 筛选设置。用移动 AO 的重叠 $S(u,u)$ 和交叉重叠 $S(u,0)$ 得到 $T=S(u,u)^{-1}S(u,0)$。在各超胞 $k$ 点对 $T^\dagger F(u)T-F(0)$ 解折叠，并乘回 $N$，这一项与局域势及 KB 的变化一起求差分。$F(u)$ 含交换比例。只有实际移动的 AO 列需要计算交叉重叠。此处的投影与一阶 DFPT 中扣除外侧轨道导数的约定一致。
 
 [杂化泛函回归](test/test_hybrid.py)使用四个电子 $k$ 点和两个声子 $q$ 点，检查相位、剩余超胞 $k$ 权重、二阶共轭关系和一阶导数。H₂ 上的 $\Gamma$ 点完整二阶差分另用 73 次 SCF 验证，采用上面的半格平移、$5\times10^{-4}$ Bohr 步长及 $10^{-13}$ SCF 阈值。与最大位移 $3.5\times10^{-4}$ Bohr 的独立集体位移相比，方向二阶导数最大差为 $4.27\times10^{-6}$ Ry/Bohr²。该小基组构型有虚频，仅用于方法验证。

@@ -1,6 +1,8 @@
 """Directed transition exchange, with primitive-cell orbits on the BvK mesh."""
 import numpy as np
 
+from symbasis.bonds import bond_orbits
+
 
 class ExchangeStars:
     """Select LibRI outputs and route them to the owners of symmetry images.
@@ -30,20 +32,13 @@ class ExchangeStars:
             return (i+nat*cell, j+nat*np.ravel_multi_index(tuple(end % repeat), repeat),
                     tuple((end//repeat) % self.period))
 
-        seen = set()
-        for i, j, *r in np.ndindex(nat, nat, *mesh):
-            if (i, j, tuple(r)) in seen:
-                continue
+        operations = [symmetry.operations[a] for a in self.indices]
+        for (i, j, r), images in bond_orbits(operations, mesh):
             key = native(i, j, r)
             self.sectors.append(key)
-            for a in self.indices:
+            for (u, v, delta), moves in images.items():
+                a = self.indices[moves[0].operation]
                 op = symmetry.operations[a]
-                u, v = op.perm[i], op.perm[j]
-                delta = (op.w @ r + op.shift[j] - op.shift[i]) % mesh
-                image = u, v, tuple(delta)
-                if image in seen:
-                    continue
-                seen.add(image)
                 targets = []
                 for cell, t in enumerate(cells):
                     dst = native(u, v, delta, cell)
@@ -55,8 +50,6 @@ class ExchangeStars:
                         targets.append((dst, phase))
                 if targets:
                     self.local.setdefault(key, []).append((a, op.rotations[i], op.rotations[j], targets))
-        if len(seen) != nat*nat*np.prod(mesh):
-            raise ValueError("Incomplete directed exchange orbits")
 
     def restore(self, representatives, actions):
         """Mix complex partners only after combining the two real contractions."""

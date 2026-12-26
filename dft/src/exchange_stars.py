@@ -1,6 +1,8 @@
 """Irreducible real-space exchange blocks on a periodic AO mesh."""
 import numpy as np
 
+from symbasis.bonds import bond_orbits, periodic_rotation
+
 
 class ExchangeStars:
     """One native output per orbit. Only send that block to ranks using it."""
@@ -21,31 +23,18 @@ class ExchangeStars:
         # doubles the shifted axes. Retain automorphisms of that lattice.
         actions = {}
         for op in sym.ops:
-            if not np.any((op.w*self.period) % self.period[:, None]):
+            if periodic_rotation(op.w, self.period) is not None:
                 actions.setdefault((op.w.tobytes(), op.t.tobytes()), op)
-        seen = set()
-        for i, j, *r in np.ndindex(nat, nat, *period):
-            key = (i, j, tuple(r))
-            if key in seen:
-                continue
+        actions = tuple(actions.values())
+        for key, images in bond_orbits(actions, self.period):
             self.sectors.append(key)
-            images = {key: None}
-            for op in actions.values():
-                cell = op.w @ r+op.shift[j]-op.shift[i]
-                target = (op.perm[i], op.perm[j], tuple(cell % self.period))
-                images.setdefault(target, op)
-            if not seen.isdisjoint(images):
-                raise ValueError("Inconsistent real-space exchange orbits")
-            seen.update(images)
             ranks = {owner[a] for a, _, _ in images}
-            if owner[i] == comm.rank:
+            if owner[key[0]] == comm.rank:
                 for rank in ranks:
                     self.send[rank].append(key)
             if comm.rank in ranks:
-                self.local[key] = [(target, op) for target, op in images.items()
-                                   if owner[target[0]] == comm.rank]
-        if len(seen) != self.count:
-            raise ValueError("Incomplete real-space exchange orbits")
+                self.local[key] = [(target, None if target == key else actions[moves[0].operation])
+                                   for target, moves in images.items() if owner[target[0]] == comm.rank]
 
     def restore(self, channels):
         """Return local K(0,R), jointly rotating the Pauli or collinear channels."""

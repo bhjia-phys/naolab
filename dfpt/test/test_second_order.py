@@ -1,4 +1,5 @@
 """Fixed-orbital finite differences and two-phonon normalization."""
+from importlib.util import find_spec
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -59,6 +60,40 @@ class SecondOrderTest(unittest.TestCase):
             np.testing.assert_allclose(second[:, :, 0, 0, 0, 0, 0], 3+2*(z[:, None]+z[None, :]), atol=1e-12)
             np.testing.assert_allclose(second[:, :, 0, 3, 1, 0, 1], np.tile(z[:, None], (1, len(q))), atol=1e-12)
             np.testing.assert_allclose(second, second.transpose(1, 0, 3, 2, 4, 5, 6), atol=1e-12)
+
+    @unittest.skipUnless(find_spec("spglib"), "needs space-group operations")
+    def test_signed_displacements(self):
+        # Inversion exchanges the two sites and reverses the neighbor offset.
+        # Local potentials on the sites transform into the chosen complex KS gauge.
+        g = self.g
+        q = g.k[[1, 2, 0]]
+        phase = np.random.default_rng(72).normal(size=g.e.shape)
+        with patch.object(g, "c", g.c*np.exp(1j*phase[:, None])):
+            full = FiniteDisplacements(g, q)
+            reduced = FiniteDisplacements(g, q, symmetry=True)
+
+            def potential(u):
+                x, y = u[:, 0], u[:, 1]
+                field = np.stack([x[:, 0], -y[:, 0]], axis=1) + (u**2).sum(axis=2)
+                field[:, 0] += (x*np.roll(y, -1, axis=0)).sum(axis=1)
+                field[:, 1] += (y*np.roll(x, 1, axis=0)).sum(axis=1)
+                field[:, 0] += x[:, 0]*np.roll(x[:, 0], 1)
+                field[:, 1] += y[:, 0]*np.roll(y[:, 0], -1)
+                v = full.phase.conj() @ field
+                return g.c[full.partner].conj().swapaxes(-1, -2) @ (v[:, None, :, None]*g.c)
+
+            for fd, count in ((full, 217), (reduced, 42)):
+                with patch.object(fd, "potential_change", side_effect=potential) as apply:
+                    result = fd.cartesian()
+                self.assertEqual(fd.planned_scf_count, count)
+                self.assertEqual(apply.call_count, count-1)
+                if fd is full:
+                    ref = result
+                else:
+                    for actual, expected in zip(result, ref):
+                        np.testing.assert_allclose(actual, expected, atol=1.e-11, rtol=0)
+            with patch.object(g, "nspin", 2), self.assertRaisesRegex(ValueError, "nspin=1"):
+                FiniteDisplacements(g, q, symmetry=True)
 
     def test_complex_modes(self):
         rng = np.random.default_rng(8)
