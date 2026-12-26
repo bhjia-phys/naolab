@@ -9,8 +9,9 @@ import numpy as np
 
 from dft import run_scf
 from dft.test.verify_scf import prepare
-from dfpt import run
+from dfpt import displacement_cache, run
 from dfpt.ground import GroundState
+from dfpt.second_order import FiniteDisplacements
 from linalg.parallel import get_comm
 
 
@@ -44,6 +45,26 @@ class DistributedStars(unittest.TestCase):
         with patch.object(run, "_solve", solve):
             with self.assertRaisesRegex(RuntimeError, "rank 1: ValueError: injected"):
                 list(run.calculate_many(self.g, self.points))
+
+    def test_collective_displacement_restart(self):
+        # Each rank has its own temporary directory. Only rank zero should
+        # access the cache, including the partially completed signed group.
+        with TemporaryDirectory() as folder:
+            opts = dict(cache_dir=folder, step=.003)
+            fd = FiniteDisplacements(self.g, self.points, **opts)
+            shape = (3, *self.g.e.shape, self.g.e.shape[-1])
+            values = [np.full(shape, n, complex) for n in range(1, 5)]
+            with patch.object(displacement_cache, "save_result", wraps=displacement_cache.save_result) as write:
+                with patch.object(fd, "potential_change", side_effect=[values[0], RuntimeError("stop")]), \
+                        self.assertRaisesRegex(RuntimeError, "stop"):
+                    fd.derivative(0, 0, 1)
+                resumed = FiniteDisplacements(self.g, self.points, **opts)
+                with patch.object(resumed, "potential_change", side_effect=values[1:]):
+                    second, _ = resumed.derivative(0, 0, 1)
+            self.assertEqual(resumed.cached_samples, 1)
+            np.testing.assert_allclose(second, -1./fd.step**2)
+            counts = self.comm.allgather(write.call_count)
+            self.assertEqual(counts, [4]+[0]*(self.comm.size-1))
 
     def test_cli_writes_once_across_batches(self):
         import json

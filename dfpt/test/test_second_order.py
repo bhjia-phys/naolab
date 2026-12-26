@@ -1,6 +1,7 @@
 """Fixed-orbital finite differences and two-phonon normalization."""
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ import numpy as np
 from scipy.constants import physical_constants
 
 from ao.test.sampled import density_pair, project_field, sample_bloch
+from dfpt import run, second_order
 from dfpt.ground import GroundState
 from dfpt.response import WaveVector
 from dfpt.second_order import FiniteDisplacements, calculate, project_modes
@@ -18,7 +20,8 @@ class SecondOrderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         case = Path(__file__).resolve().parents[2]/"lr-mbpt/examples/bse_h2"
-        cls.g = GroundState.from_scf(run_scf(case))
+        cls.state = run_scf(case)
+        cls.g = GroundState.from_scf(cls.state)
 
     def test_tiled_basis_motion(self):
         g = self.g
@@ -60,6 +63,106 @@ class SecondOrderTest(unittest.TestCase):
             np.testing.assert_allclose(second[:, :, 0, 0, 0, 0, 0], 3+2*(z[:, None]+z[None, :]), atol=1e-12)
             np.testing.assert_allclose(second[:, :, 0, 3, 1, 0, 1], np.tile(z[:, None], (1, len(q))), atol=1e-12)
             np.testing.assert_allclose(second, second.transpose(1, 0, 3, 2, 4, 5, 6), atol=1e-12)
+
+    @unittest.skipUnless(find_spec("spglib"), "needs space-group operations")
+    def test_cached_representatives(self):
+        # Fill only independent groups, then project onto different final states
+        # and change the transfer order, without repeating the SCFs.
+        g = self.g
+        order = [2, 0, 1]
+        rng = np.random.default_rng(42)
+        shape = (3, *g.e.shape, g.e.shape[-1])
+
+        def sample(u):
+            return rng.normal(size=shape)+1j*rng.normal(size=shape)
+
+        with TemporaryDirectory() as folder:
+            opts = dict(cache_dir=folder, symmetry_directions=True)
+            fd = FiniteDisplacements(g, g.k, **opts)
+            with patch.object(fd, "potential_change", side_effect=sample) as solve, \
+                    patch.object(fd, "_accumulate", side_effect=AssertionError("dense Hessian")):
+                fd.populate_cache()
+            self.assertEqual(solve.call_count, fd.planned_scf_count-1)
+            self.assertEqual(len(list(fd.cache.path.glob("r*.npz"))), len(list(fd.plan)))
+
+            shifted = g.k[order].copy()
+            shifted[0, 0] += 1
+            rotated = FiniteDisplacements(g, shifted, **opts)
+            with patch.object(FiniteDisplacements, "potential_change", side_effect=AssertionError("SCF")):
+                second, first = fd.cartesian()
+                d2, d1 = rotated.cartesian()
+                self.assertEqual(rotated.cached_samples, solve.call_count)
+                np.testing.assert_allclose(d2, second[order][:, order], atol=1e-10)
+                np.testing.assert_allclose(d1, first[order], atol=1e-10)
+                w2 = np.ones((3, 6))
+                eigen = np.broadcast_to(np.eye(6), (3, 6, 6))
+                valid = w2 > 0
+                for band in range(2):
+                    def project(t, block):
+                        return block[:, band, band]
+                    actual = rotated.projected_modes(project, (3,), w2, eigen, valid)
+                    expected = project_modes(d2[..., band, band], g.masses, w2, eigen, valid)
+                    np.testing.assert_allclose(actual, expected, atol=1e-10)
+
+            # A damaged file only invalidates its own signed group.
+            target = next(iter(fd.plan))
+            (fd.cache.path/"r0-i0-j0.npz").write_bytes(b"truncated")
+            with self.assertWarnsRegex(RuntimeWarning, "invalid displacement cache"), \
+                    patch.object(fd, "potential_change", side_effect=sample) as solve:
+                fd.populate_cache()
+            self.assertEqual(solve.call_count, len(target.samples))
+
+    def test_mixed_group_interrupt_and_input_changes(self):
+        g = self.g
+        values = [np.full((3, 3, 2, 2), x, complex) for x in (1, 8, 3, 4)]
+        pair = (1, 0, 3)
+        with TemporaryDirectory() as folder:
+            fd = FiniteDisplacements(g, g.k, cache_dir=folder)
+            with patch.object(fd, "potential_change", side_effect=[*values[:2], RuntimeError("stop")]), \
+                    self.assertRaisesRegex(RuntimeError, "stop"):
+                fd.derivative(*pair)
+            # A failed write must leave the preceding two samples readable.
+            with patch.object(fd, "potential_change", return_value=values[2]), \
+                    patch("abacus_io.output.np.savez_compressed", side_effect=OSError("disk full")), \
+                    self.assertRaisesRegex(OSError, "disk full"):
+                fd.derivative(*pair)
+            resume = FiniteDisplacements(g, g.k, maxiter=200, cache_dir=folder)
+            with patch.object(resume, "potential_change", side_effect=values[2:]):
+                actual, first = resume.derivative(*pair)
+            self.assertIsNone(first)
+            self.assertEqual(resume.cached_samples, 2)
+            np.testing.assert_allclose(actual, 2./(4*fd.step**2))
+
+            for option in (dict(step=.001), dict(scf_tol=1e-8), dict(scf_symmetry=True)):
+                other = FiniteDisplacements(g, g.k, cache_dir=folder, **option)
+                self.assertNotEqual(other.cache.path, fd.cache.path)
+            with patch.object(g, "c", g.c*1j):
+                other = FiniteDisplacements(g, g.k, cache_dir=folder)
+                self.assertNotEqual(other.cache.path, fd.cache.path)
+            with self.assertRaisesRegex(ValueError, "cache_dir"):
+                FiniteDisplacements(g, g.k).populate_cache()
+
+    def test_cache_only_cli_then_full_output(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            np.savez(path/"gs.npz", **self.state)
+            np.savez(path/"q.npz", **run.calculate(self.g, np.zeros(3)))
+            args = ["dfpt.second_order", str(path/"gs.npz"), str(path/"q.npz"),
+                    "--cache-dir", str(path/"cache")]
+            value = np.ones((1, *self.g.e.shape, self.g.e.shape[-1]), complex)
+            with patch("sys.argv", args), patch.object(FiniteDisplacements, "potential_change",
+                                                      return_value=value) as solve, \
+                    patch.object(FiniteDisplacements, "cartesian", side_effect=AssertionError("dense Hessian")):
+                second_order.main()
+            self.assertEqual(solve.call_count, 72)
+            args.extend(["--scf-nmax", "200", "--output", str(path/"second.npz")])
+            with patch("sys.argv", args), patch.object(FiniteDisplacements, "potential_change",
+                                                      side_effect=AssertionError("SCF")):
+                second_order.main()
+            with np.load(path/"second.npz") as result:
+                self.assertEqual(result["scf_count"], 0)
+                self.assertEqual(result["cached_samples"], 72)
+                self.assertEqual(result["g2_Ry"].shape, (1, 1, 6, 6, 3, 2, 2))
 
     @unittest.skipUnless(find_spec("spglib"), "needs space-group operations")
     def test_signed_displacements(self):

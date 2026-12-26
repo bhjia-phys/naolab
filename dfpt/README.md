@@ -164,7 +164,7 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 
 ## 二阶电子–声子矩阵元
 
-`dfpt.second_order.calculate` 和命令行入口输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。
+`dfpt.second_order.calculate` 和命令行的 `--output` 输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。两条路径都可以[按位移组断点续算](#按位移组断点续算)。
 
 [有限位移模块](src/second_order.py)采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
 
@@ -216,6 +216,30 @@ print(fd.planned_scf_count)
 ```
 
 `fd.scf_kpoints` 按执行顺序记录每个 SCF 的不可约 $k$ 点数。`fd.scf_exchange_blocks` 记录原生交换的 (实际块数, 全部块数)。没有启用相应约化时列表为空。`calculate` 和命令行输出中保留同名数组。内部约化不改变位移构型数，在仅有一个超胞 $k$ 点或剩余空间操作很少时，建议单独比较耗时。
+
+### 按位移组断点续算
+
+用 `--cache-dir` 保存平衡 KS 基中的电子响应。中断后重新运行同一命令即可。只提供缓存目录时，程序逐组计算，不分配完整的 $D^{(2)}$ 和 $g^{(2)}$。需要这两份电子张量时，在同一命令上加 `--output second.npz`。省略 `--cache-dir` 时仍按原流程计算，不读写缓存。
+
+```bash
+.venv/bin/python -m dfpt.second_order h2.npz q0.npz q1.npz q2.npz \
+    --step .003 --symmetry-directions --cache-dir fd-cache
+```
+
+在 Python 中可用同一目录预计算，也可直接调用 `cartesian()` 或将 `fd` 传给 STE。三种调用都自动补算缺失的位移。
+
+```python
+from dfpt.second_order import FiniteDisplacements
+
+fd = FiniteDisplacements(ground, q, step=.003, symmetry_directions=True, cache_dir="fd-cache")
+fd.populate_cache()
+print(fd.cache.path, fd.scf_count, fd.cached_samples)
+```
+
+- [缓存](src/displacement_cache.py)按代表位移组 $(R,I,J)$ 分文件。开启对称性时只保存位移计划选出的独立组。每完成一个独立的正负号构型，先恢复该构型在组内的等价像，再写入临时文件，写完后一次性替换该组的 NPZ 文件。记录包含已完成的符号数、二阶差分的未归一化带符号和，单坐标组还包含一阶和。下次从组内下一个构型继续。未收敛的 SCF 从头重算，可用 `--scf-nmax` 增加迭代上限。
+- 每个和的形状为 $[t,k,m,n]$，其中 $t=q+p$，共线自旋另有通道轴。平衡态局域势和可选的交换势单独保存在 `equilibrium.npz`。单个组损坏时发出警告并重算该组。MPI 由 0 号进程读写，再将命中结果广播给全部进程。
+- 基态结构、电子网格、KS 系数及能量、赝势与基组文件内容、位移步长、SCF 精度和对称操作等决定缓存子目录。同一组 $q$ 点可以重排，也可以换成等价倒格矢表示（如分量 $+1/2$ 和 $-1/2$）。更换声子模或激子基、调整 MPI 进程数仍可复用。改变 KS 规范会另建缓存。升级底层数值库后若要强制重算，可指定新目录。
+- `scf_count`、`scf_kpoints` 和 `scf_exchange_blocks` 只统计实际执行的 SCF。`cached_samples` 累计复用的独立非零位移数，平衡态单独处理。完整命中时 `scf_count` 为零。缓存恢复后重新做组间对称变换及所需投影。
 
 ### 杂化泛函和数值验收
 
