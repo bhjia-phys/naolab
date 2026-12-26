@@ -58,9 +58,16 @@ class Fock:
         if self.domain.sum(int(any(np.any(abs(x.imag) > 1.e-14) for x in pairs.values()))):
             yield 1j, {key: block.imag for key, block in pairs.items()}
 
-    def _components(self, dm):
+    def _components(self, dm, *, local=False):
+        # Native RI consumes just the owned atom rows. Factorization needs
+        # square matrices, and spinor Pauli traces need both spin blocks.
+        rows = None
+        if local and not self.g.spinor:
+            rows = slice(self.offsets[self.rows.start], self.offsets[self.rows.stop])
         if self.sym:
-            dm = self.sym.matrices(dm)
+            dm = self.sym.matrices(dm, rows=rows)
+        elif rows is not None:
+            dm = np.asarray(dm)[:, :, rows]
         if self.g.spinor:
             # Pauli expansion P = (P0 I + P.sigma)/2. Spin trace gives
             # a factor of two in the energy and the fixed-P force.
@@ -73,7 +80,7 @@ class Fock:
     def blocks(self, dm):
         """Local signed exchange blocks, before hybrid scaling and k folding."""
         channels = []
-        for component, _ in self._components(dm):
+        for component, _ in self._components(dm, local=True):
             values = {}
             for factor, blocks in self._blocks(component):
                 part = self.ri.apply_exchange(blocks)
@@ -116,5 +123,5 @@ class Fock:
                 out += (.5*self.g.alpha*mult)*f
             return self.domain.sum(out)
         return self.g.alpha*sum(mult*self.ri.exchange_force(blocks)
-                                for component, mult in self._components(dm)
+                                for component, mult in self._components(dm, local=True)
                                 for _, blocks in self._blocks(component))

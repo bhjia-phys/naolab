@@ -72,13 +72,18 @@ def fit_periodic(lattice, sites, species, files, repeat, options, comm, *, deriv
 def density_blocks(p, k, period, offsets, rows):
     """Transform unweighted P(k) into local P(0,R) blocks on a periodic mesh.
 
+    P may contain all AO rows or just the rows of the owned atoms.
     A half-shifted axis uses twice as many residues with alternating signs.
     Only the occupied k mesh contributes to the normalization.
     """
-    first = offsets[rows.start]
-    slab = np.zeros((*period, offsets[rows.stop]-first, offsets[-1]), complex)
+    first, stop = offsets[rows.start], offsets[rows.stop]
+    if p.shape[-2] == offsets[-1]:
+        p = p[:, first:stop]
+    if p.shape != (len(k), stop-first, offsets[-1]):
+        raise ValueError("Expected full or owned AO rows of P(k)")
+    slab = np.zeros((*period, stop-first, offsets[-1]), complex)
     indices = fft_indices(k, period)
-    slab[indices] = p[:, first:offsets[rows.stop]]
+    slab[indices] = p
     slab = np.fft.fftn(slab, axes=(0, 1, 2))/len(k)
     yield from split_blocks(slab, offsets, rows)
 

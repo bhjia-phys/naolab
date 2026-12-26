@@ -51,6 +51,38 @@ class RotationTest(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("spglib"), "requires spglib")
 class MeshTest(unittest.TestCase):
+    def test_local_matrix_rows(self):
+        g = System(ROOT/"dft/examples/si")
+        basis = load_orbitals(g.orbitals)
+        rng = np.random.default_rng(45)
+        for real in (False, True):
+            if real:
+                g.k = np.array(list(np.ndindex(2, 2, 2)))/2
+            sym = Symmetry(g, basis, GridDomain(g.mesh), 1)
+            self.assertEqual(sym.real_mesh, real)
+            offsets = np.cumsum([0]+[len(o) for o in sym.ops[0].rotations])
+            shape = (1, len(sym.reps), offsets[-1], offsets[-1])
+            x = rng.normal(size=shape)+1j*rng.normal(size=shape)
+            expected = np.zeros((1, len(g.k), *shape[-2:]), complex)
+            counts = np.zeros(len(g.k), int)
+            for op in sym.ops:
+                for i, j in enumerate(op.targets[sym.reps]):
+                    expected[:, j] += op.transform(x[:, i], g.k[j], matrix=True)
+                    counts[j] += 1
+            expected /= counts[None, :, None, None]
+            np.testing.assert_allclose(sym.matrices(x), expected, atol=1.e-13)
+            n, shift = product_mesh(g.k, g.weights)
+            for atoms in (range(1), range(1, 2), range(2, 2)):
+                rows = slice(offsets[atoms.start], offsets[atoms.stop])
+                actual = sym.matrices(x, rows=rows)
+                np.testing.assert_allclose(actual, expected[:, :, rows], atol=1.e-13)
+                args = g.k, n*(1+shift), offsets, atoms
+                full = dict(density_blocks(expected[0], *args))
+                local = dict(density_blocks(actual[0], *args))
+                self.assertEqual(local.keys(), full.keys())
+                for key in full:
+                    np.testing.assert_allclose(local[key], full[key], atol=1.e-13)
+
     def test_si(self):
         state = compare(ROOT/"dft/examples/si")
         np.testing.assert_array_equal(state["irreducible_weights"], [.25, .75])

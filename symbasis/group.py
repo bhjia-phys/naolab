@@ -69,7 +69,10 @@ class Operation:
     def orbital_map(self):
         offsets = np.cumsum([0]+[len(x) for x in self.rotations])
         order = np.concatenate([np.arange(offsets[i], offsets[i+1]) for i in np.argsort(self.perm)])
-        return sparse.block_diag(self.rotations, format="csr")[order]
+        result = sparse.block_diag(self.rotations, format="csr")[order]
+        # Dense atom blocks have exact zeros between different radial shells.
+        result.eliminate_zeros()
+        return result
 
     @cached_property
     def row_shift(self):
