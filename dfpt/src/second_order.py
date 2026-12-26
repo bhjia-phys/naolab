@@ -32,10 +32,12 @@ class FiniteDisplacements:
 
     q is the complete Gamma-centred phonon mesh in any order. The electronic
     mesh may be finer. step is a Cartesian displacement in Bohr.
+    symmetry reuses signed Cartesian stencils. symmetry_directions includes
+    that reduction and spans the Hessian with rotated Cartesian derivatives.
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
-                 mixing=.4, max_cells=64, symmetry=False):
+                 mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False):
         self.g = g = ground
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
@@ -55,7 +57,7 @@ class FiniteDisplacements:
         self.plus = np.array([k_partners(q, np.ones(n)/n, t) for t in q])
         self.partner = np.array([k_partners(g.k, g.weights, t) for t in q])
         self.sc = Supercell(g, rep)
-        self.plan = DisplacementPlan(self.sc, q, self.partner, symmetry)
+        self.plan = DisplacementPlan(self.sc, q, self.partner, symmetry, directions=symmetry_directions)
         self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
         self.sites = self.sc.sites.reshape(n, -1, 3)
@@ -384,7 +386,8 @@ def calculate(ground, responses, **options):
                 band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
-                supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count)
+                supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count,
+                symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions)
 
 
 def main():
@@ -396,6 +399,8 @@ def main():
     parser.add_argument("--scf-tol", type=float, default=1e-11)
     parser.add_argument("--max-cells", type=int, default=64)
     parser.add_argument("--symmetry", action="store_true", help="Reuse symmetry-equivalent scalar displacements")
+    parser.add_argument("--symmetry-directions", action="store_true",
+                        help="Also span Cartesian derivative pairs with rotated directions")
     parser.add_argument("--libxc")
     add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
@@ -408,7 +413,8 @@ def main():
                 yield data
 
     result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol,
-                       max_cells=args.max_cells, symmetry=args.symmetry)
+                       max_cells=args.max_cells, symmetry=args.symmetry,
+                       symmetry_directions=args.symmetry_directions)
     save_result(args.output, result)
     print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
 

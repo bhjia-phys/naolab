@@ -69,6 +69,8 @@ s = model.solve(tol=1e-11)
 print(fd.scf_count, s.energy_ry, s.formation_ry, s.distortion_ry, s.emission_ry)
 ```
 
+标量闭壳层可在构造 `FiniteDisplacements` 时传入 `symmetry=True` 合并等价构型，或使用 `symmetry_directions=True` 进一步约化方向对。先读取 `fd.planned_scf_count` 可以估算代价。两者都在平衡 KS 规范中恢复电子矩阵元，再投影到给定的激子态，无需对激子根构造表示。混合方向的步长误差见[二阶差分约定](../dfpt/README.md#有限位移的对称性)。
+
 若需要完整电子矩阵元，仍可单独调用 [`dfpt.second_order.calculate`](../dfpt/README.md#二阶电子声子矩阵元)，再把其返回字典或 `with np.load("second.npz") as second:` 内的 `second` 传给 `second_order`。这两条路线任选一条，分别调用会重复位移 SCF。两次响应中的 $q$ 点可以各自排序，须保留同一组声子本征矢和电子波函数。直接投影沿用一阶响应的声子模，已有电子结果还会检查两阶声子规范、频率、模式筛选及电子动量伙伴。`skip_imaginary=True` 仅用于这个测试晶胞，例子中的虚频不参与任一阶的投影。
 
 令 $\lambda=(q,\nu)$，$\eta=(p,\mu)$。`g2_Ry` 将电子从 $k$ 散射至 $[k+q+p]$。以 $X_Q$ 表示 TDA 振幅矩阵，每列为一个裸激子，在包含所有电子动量的电子–空穴基上有

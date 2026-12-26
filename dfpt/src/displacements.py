@@ -1,10 +1,11 @@
 """Signed finite-difference stencils on a complete diagonal supercell mesh."""
+from itertools import combinations
 from typing import NamedTuple
 
 import numpy as np
 
 from periodic.mesh import same_q
-from symbasis.bonds import BondMove, bond_images, periodic_rotation
+from symbasis.bonds import BondMove, bond_images, bond_orbits, periodic_rotation
 from .symmetry import _operations, band_map
 
 
@@ -49,17 +50,74 @@ def _axis_map(rotation):
     return axes
 
 
+def _direction_rows(ops, moves, stencils, onsite):
+    """Rows [seed,move,9] acting on the two Cartesian indices of a target Hessian."""
+    q = np.array([ops[m.operation].q for m in moves])
+    swap = np.array([m.swapped for m in moves])
+    rows = np.empty((len(stencils), len(moves), 9))
+    linear = np.zeros((len(stencils), len(moves), 3)) if onsite else None
+    for n, stencil in enumerate(stencils):
+        _, i, j = stencil.pair
+        x, y = q[:, :, i % 3], q[:, :, j % 3]
+        outer = x[:, :, None]*y[:, None, :]
+        if onsite:
+            outer = (outer+outer.transpose(0, 2, 1))*.5
+            if i == j:
+                linear[n] = x
+        else:
+            outer[swap] = outer[swap].transpose(0, 2, 1)
+        rows[n] = outer.reshape(len(moves), 9)
+    return rows, linear
+
+
+def _select(ops, stabilizer, candidates, onsite):
+    """Minimize signed SCFs, then seed count and conditioning, over at most 511 subsets."""
+    rows, linear = _direction_rows(ops, stabilizer, candidates, onsite)
+    dim = 6 if onsite else 9
+    costs = [len(s.samples) for s in candidates]
+    best = (np.inf, np.inf, np.inf)
+    chosen = None
+    for size in range(1, len(candidates)+1):
+        if size*len(stabilizer) < dim:
+            continue
+        for group in combinations(range(len(candidates)), size):
+            cost = sum(costs[i] for i in group)
+            if (cost, size) > best[:2]:
+                continue
+            indices = list(group)
+            if onsite and np.linalg.matrix_rank(linear[indices].reshape(-1, 3), tol=1e-8) != 3:
+                continue
+            sv = np.linalg.svd(rows[indices].reshape(-1, 9), compute_uv=False)
+            if sv[dim-1] < 1e-8:
+                continue
+            score = cost, size, sv[0]/sv[dim-1]
+            if score < best:
+                best, chosen = score, indices
+    if chosen is None:
+        raise ValueError("Incomplete span of two-displacement directions")
+    return best, [candidates[i] for i in chosen]
+
+
+def _weights(rows, rank):
+    """Pseudoinverse in the small direction space. The electronic axes are spectators."""
+    matrix = rows.reshape(-1, rows.shape[-1])
+    if np.linalg.matrix_rank(matrix, tol=1e-8) != rank:
+        raise ValueError("Incomplete image of two-displacement directions")
+    return np.linalg.pinv(matrix, rcond=1e-10).T.reshape(rows.shape)
+
+
 class DisplacementPlan:
     """Geometry and equilibrium band maps only. No displaced operators are cached."""
 
-    def __init__(self, cell, q, partner, symmetry):
+    def __init__(self, cell, q, partner, symmetry, *, directions=False):
         self.cell, self.q, self.partner = cell, q, partner
         self.reverse = np.ravel_multi_index((-cell.cells % cell.repeat).T, cell.repeat)
         self.ops = []
         self.targets = []
         self.axes = []
         self.sewing = {}
-        if symmetry:
+        self.directions = directions
+        if symmetry or directions:
             for op in _operations(cell.g):
                 if periodic_rotation(op.w, cell.repeat) is None:
                     continue
@@ -94,11 +152,7 @@ class DisplacementPlan:
         # The Fourier sum also adds the exchanged pair (-R,j,i).
         return i < j or (i == j and r <= self.reverse[r])
 
-    def _cartesian_images(self, pair):
-        r, i, j = pair
-        # A periodic bond stores the home site first, unlike the Hessian.
-        key = j//3, i//3, tuple(self.cell.cells[r])
-        bonds = bond_images(key, self.ops, self.cell.repeat, reverse=True)
+    def _cartesian_images(self, i, j, bonds):
         for (a, b, cell), moves in bonds.items():
             dest = np.ravel_multi_index(cell, self.cell.repeat)
             for move in moves:
@@ -111,14 +165,18 @@ class DisplacementPlan:
                     x, y = y, x
                 yield (dest, 3*b+x, 3*a+y), move, s, t
 
-    def stencil(self, pair):
+    def stencil(self, pair, *, bonds=None):
         """One representative derivative and all its signed Cartesian images."""
         r, i, j = pair
         diagonal = r == 0 and i == j
         images = {pair: Image(None, [(*pair, 1.)], [(i, 1.)] if diagonal else [])}
         stabilizer = []
         if self.ops:
-            for dest, move, s, t in self._cartesian_images(pair):
+            if bonds is None:
+                # A periodic bond stores the home site first, unlike the Hessian.
+                key = j//3, i//3, tuple(self.cell.cells[r])
+                bonds = bond_images(key, self.ops, self.cell.repeat, reverse=True)
+            for dest, move, s, t in self._cartesian_images(i, j, bonds):
                 if dest == pair:
                     stabilizer.append((move, s, t))
                 elif self._unique(*dest) and dest not in images:
@@ -126,7 +184,64 @@ class DisplacementPlan:
                     images[dest] = Image(move, [(*dest, s*t)], first)
         return Stencil(pair, _signs(diagonal, stabilizer), list(images.values()))
 
+    def _representative(self, key, bonds):
+        """Equivalent bonds can have different costs in a fixed Cartesian frame."""
+        rep = self.cell.repeat
+        best, selected = None, None
+        covered = set()
+        for pair in bonds:
+            if pair in covered:
+                continue
+            images = bonds if pair == key else bond_images(pair, self.ops, rep, reverse=True)
+            # A signed permutation of all three axes preserves every stencil cost.
+            covered.update(k for k, moves in images.items()
+                           if any(len(self.axes[m.operation]) == 3 for m in moves))
+            a, b, cell = pair
+            r = np.ravel_multi_index(cell, rep)
+            onsite = a == b and r == 0
+            candidates = [self.stencil((r, 3*b+i, 3*a+j), bonds={pair: images[pair]})
+                          for i, j in np.ndindex(3, 3) if not onsite or i <= j]
+            score, seeds = _select(self.ops, images[pair], candidates, onsite)
+            if best is None or score < best:
+                best, selected = score, (images, seeds, onsite)
+        return selected
+
+    def _tensor_stencils(self):
+        """Solve only representative bonds. Stream each seed through its rotated dual rows."""
+        rep = self.cell.repeat
+        for key, orbit in bond_orbits(self.ops, rep, reverse=True):
+            bonds, seeds, onsite = self._representative(key, orbit)
+            images = [[] for _ in seeds]
+            for (left, right, offset), moves in bonds.items():
+                target = np.ravel_multi_index(offset, rep)
+                pairs = [(3*right+i, 3*left+j) for i, j in np.ndindex(3, 3)
+                         if self._unique(target, 3*right+i, 3*left+j)]
+                if not pairs:
+                    continue
+                if onsite:
+                    # The symmetrized outer product already includes the transpose.
+                    moves = [move for move in moves if not move.swapped]
+                rows, linear = _direction_rows(self.ops, moves, seeds, onsite)
+                weights = _weights(rows, 6 if onsite else 9)
+                first = _weights(linear, 3) if onsite else None
+                for n, seed in enumerate(seeds):
+                    for m, move in enumerate(moves):
+                        w = weights[n, m].reshape(3, 3)
+                        second = [(target, i, j, w[i % 3, j % 3]) for i, j in pairs
+                                  if abs(w[i % 3, j % 3]) > 1e-12]
+                        single = []
+                        if onsite and seed.pair[1] == seed.pair[2]:
+                            single = [(3*left+i, x) for i, x in enumerate(first[n, m]) if abs(x) > 1e-12]
+                        if second or single:
+                            images[n].append(Image(move, second, single))
+            for seed, targets in zip(seeds, images):
+                yield Stencil(seed.pair, seed.samples, targets)
+
     def __iter__(self):
+        # For a group of signed permutations every row is already Cartesian.
+        if self.directions and any(len(axes) != 3 for axes in self.axes):
+            yield from self._tensor_stencils()
+            return
         seen = set()
         m = 3*len(self.cell.g.sites)
         for r, reverse in enumerate(self.reverse):
