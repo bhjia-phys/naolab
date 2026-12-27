@@ -211,18 +211,25 @@ def two_center_force(tables, lattice, sites, species, kpoints, p, w):
     """Contract Tr[W dS - P d(T+Vnl)] in Ry/Bohr for Hermitian, k-weighted matrices.
 
     P and W have shape (nk, nao, nao), with doubled spin-major axes for
-    spinor tables. Accumulate opposite centre forces without constructing
+    spinor tables; either may be None when streaming the charge and energy
+    terms sequentially. Accumulate opposite centre forces without constructing
     a stack of atomic derivatives.
     """
+    if p is None and w is None:
+        raise ValueError("Supply at least one of the density or energy-density matrices")
     channels = [tables.orbitals[it] for it in species]
     offsets = np.cumsum([0, *map(len, channels)])
     slices = _atom_slices(offsets)
     dim = offsets[-1]*(2 if tables.spinor else 1)
     shape = (len(kpoints), dim, dim)
-    if p.shape != shape or w.shape != shape:
+    if (p is not None and p.shape != shape) or (w is not None and w.shape != shape):
         raise ValueError(f"Expected density and energy-density matrices of shape {shape}")
     force = np.zeros((len(sites), 3))
-    charge, energy = (spin_trace(p), spin_trace(w)) if tables.spinor else (p, w)
+    terms = []
+    if w is not None:
+        terms.append((tables.s, spin_trace(w) if tables.spinor else w, 1))
+    if p is not None:
+        terms.append((tables.t, spin_trace(p) if tables.spinor else p, -1))
     for i, bra in enumerate(channels):
         for j in range(i+1, len(sites)):
             reach = tables.basis.rcut_max(species[i]) + tables.basis.rcut_max(species[j])
@@ -230,25 +237,26 @@ def two_center_force(tables, lattice, sites, species, kpoints, p, w):
             if not len(r):
                 continue
             # The reversed AO pair contributes the complex conjugate.
-            for table, dm, sign in ((tables.s, energy, 1), (tables.t, charge, -1)):
+            for table, dm, sign in terms:
                 _, grad = bloch_block(table, bra, channels[j], r, phase)
                 pair = 2*sign*np.einsum("kaij,kji->a", grad, dm[:, slices[j], slices[i]]).real
                 force[j] += pair
                 force[i] -= pair
 
-    selected = list(zip(slices, channels))
-    blocks = _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1])
-    for j, (b, db, coupling) in enumerate(blocks):
-        # dB is with respect to the beta centre. Moving the AO instead
-        # changes its sign. The adjoint term doubles the real part.
-        # Keep spin coherences through the product with D. Only dB is spin diagonal.
-        factor = spin_trace(p @ spin_diagonal(b) @ coupling) if tables.spinor else p @ b @ coupling
-        rows = 2*np.einsum("kaip,kip->ia", db, factor.conj()).real
-        for i, u in enumerate(slices):
-            if i != j:
-                pair = rows[u].sum(axis=0)
-                force[i] += pair
-                force[j] -= pair
+    if p is not None:
+        selected = list(zip(slices, channels))
+        blocks = _projector_blocks(tables, lattice, sites, species, kpoints, selected, offsets[-1])
+        for j, (b, db, coupling) in enumerate(blocks):
+            # dB is with respect to the beta centre. Moving the AO instead
+            # changes its sign. The adjoint term doubles the real part.
+            # Keep spin coherences through the product with D. Only dB is spin diagonal.
+            factor = spin_trace(p @ spin_diagonal(b) @ coupling) if tables.spinor else p @ b @ coupling
+            rows = 2*np.einsum("kaip,kip->ia", db, factor.conj()).real
+            for i, u in enumerate(slices):
+                if i != j:
+                    pair = rows[u].sum(axis=0)
+                    force[i] += pair
+                    force[j] -= pair
     return force
 
 

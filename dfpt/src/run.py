@@ -21,16 +21,19 @@ from .symmetry import restore, stars
 def _solve(ground, q, star, tol, force_step, max_cells, options):
     wave = WaveVector(ground, q, little_group=star.little, **options)
     force = ForceResponse(wave, max_cells)
-    columns, vertices, residuals = [], [], []
+    columns, vertices, pulay, dmus, residuals = [], [], [], [], []
     directions = [divmod(int(j), 3) for j in star.seeds]
     for (atom, axis), response in zip(directions, wave.solve_many(directions, tol)):
         columns.append(force.column(atom, axis, response, force_step))
         vertices.append(response.D)
+        pulay.append(response.D_pulay)
+        dmus.append(np.real_if_close(response.dmu))
         residuals.append((response.iterations, response.sternheimer_residual, response.dm_residual,
                           response.density_residual))
     if wave.symmetry_derivatives and ground.alpha and wave.exchange.operations:
         wave.symmetry_info["derivative_k_pairs"] = np.array([wave.exchange.pair_counts[d] for d in directions])
-    return np.stack(columns, axis=1), np.asarray(vertices), np.asarray(residuals), wave.symmetry_info
+    return (np.stack(columns, axis=1), np.asarray(vertices), np.asarray(pulay),
+            np.asarray(dmus, complex), np.asarray(residuals), wave.symmetry_info)
 
 
 def calculate(ground, q, **options):
@@ -66,19 +69,20 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
 
     def assemble(i, star):
         j, q = star.source, points[i]
-        columns, vertices, diagnostics, info = saved[j]
+        columns, vertices, pulay, dmus, diagnostics, info = saved[j]
         iterations = np.zeros(3*len(ground.sites), int)
         if i == j:
             iterations[star.seeds] = diagnostics[:, 0]
         if symmetry:
             if i != j:
                 FourierGrid(ground.mesh, ground.lattice, ground.cutoff, q)
-            phi, vertices, errors = restore(ground, points[j], partners[j], star.seeds, star.images[i],
-                                            columns, vertices, diagnostics)
+            phi, vertices, errors, pulay, dmus = restore(
+                ground, points[j], partners[j], star.seeds, star.images[i],
+                columns, vertices, diagnostics, pulay_vertices=pulay, dmu_seeds=dmus)
         else:
             phi, errors = columns, diagnostics[:, 1:]
-        result = _assemble(ground, q, partners[i], phi, vertices, iterations, errors, points[j], star.seeds,
-                           repeats[j], tol, force_step, frequency_floor, gamma_asr)
+        result = _assemble(ground, q, partners[i], phi, vertices, pulay, dmus, iterations, errors,
+                           points[j], star.seeds, repeats[j], tol, force_step, frequency_floor, gamma_asr)
         result.update(info)
         return result
 
@@ -110,7 +114,7 @@ def calculate_many(ground, points, *, tol=1e-9, force_step=1e-3, max_cells=64, f
             del result
 
 
-def _assemble(ground, q, partner, phi, vertices, iterations, errors, source, seeds, repeat,
+def _assemble(ground, q, partner, phi, vertices, pulay, dmus, iterations, errors, source, seeds, repeat,
               tol, force_step, frequency_floor, gamma_asr):
     nat = len(ground.sites)
     asr = gamma_asr and np.max(abs(q)) < 1e-12
@@ -123,17 +127,36 @@ def _assemble(ground, q, partner, phi, vertices, iterations, errors, source, see
         projector = np.eye(3*nat) - translation @ translation.T/nat
         phi_used = projector @ phi_used @ projector
     dyn, omega2, omega, modes, valid, coupling = phonon_modes(phi_used, ground.masses, vertices, frequency_floor)
+    _, _, _, _, _, coupling_pulay = phonon_modes(phi_used, ground.masses, pulay, frequency_floor)
+    dmu_cart = np.real_if_close(dmus)
+    inv = np.repeat(ground.masses, 3) * (
+        physical_constants["atomic mass constant"][0] / physical_constants["electron mass"][0])
+    inv = 1. / np.sqrt(inv)
+    dmu_mode = np.full((len(omega), *dmu_cart.shape[1:]), np.nan + 0j)
+    if np.any(valid):
+        disp = (modes[:, valid] * inv[:, None]) / np.sqrt(2 * omega[valid])
+        dmu_mode[valid] = np.tensordot(disp.T, dmu_cart, axes=1)
+    dmu_mode = np.real_if_close(dmu_mode)
     time = physical_constants["atomic unit of time"][0]
+    fermi = getattr(ground, "fermi", None)
     return dict(q=q, k=ground.k, k_plus_q=partner, k_weights=ground.weights,
                 phase_convention="Bloch and displacement phases exp(+2pi i k.R), exp(+2pi i q.R); no ionic basis phase",
                 lattice_bohr=ground.lattice, positions_bohr=ground.sites, masses_u=ground.masses,
                 atomic_symbols=ground.symbols, fft_mesh=ground.mesh, ecutrho_Ry=ground.cutoff, response_tol=tol,
-                band_energy_Ry=ground.e, nocc=ground.no, nspin=ground.nspin,
+                band_energy_Ry=ground.e, occupations=ground.occ, nocc=ground.no, nspin=ground.nspin,
+                metallic=bool(getattr(ground, "metallic", False)),
+                smearing_method=getattr(ground, "smearing", "fixed"),
+                smearing_sigma_Ry=float(getattr(ground, "width", 0.)),
+                fermi_Ry=np.asarray(fermi, float) if fermi is not None else np.nan,
+                nelec=float(ground.ne), nupdown=float(getattr(ground, "nupdown", 0.)),
                 functional=ground.functional, exx_alpha=ground.alpha,
                 D_Ry_per_bohr=vertices.reshape(nat, 3, *vertices.shape[1:]),
+                D_pulay_Ry_per_bohr=pulay.reshape(nat, 3, *pulay.shape[1:]),
+                dmu_Ry_per_bohr=dmu_cart.reshape(nat, 3, *dmu_cart.shape[1:]),
                 phi_raw_Ry_per_bohr2=phi, phi_used_Ry_per_bohr2=phi_used,
                 dynamical_au=dyn, omega2_au=omega2, signed_frequency_THz=omega/(2*np.pi*time*1e12),
-                eigenvectors=modes, valid_mode=valid, g_Ry=coupling,
+                eigenvectors=modes, valid_mode=valid, g_Ry=coupling, g_pulay_Ry=coupling_pulay,
+                dmu_mode_Ry=dmu_mode,
                 gamma_asr_applied=asr, hermiticity_error=herm_error, force_step_bohr=force_step,
                 force_supercell=repeat, frequency_floor_au=frequency_floor,
                 representative_q=source, representative_directions=seeds, iterations=iterations,

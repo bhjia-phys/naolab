@@ -133,8 +133,9 @@ def stars(g, points, repeats, symmetry):
     return result
 
 
-def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics):
-    """Expand force columns and fixed-orbital vertices into one target q."""
+def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
+            pulay_vertices=None, dmu_seeds=None):
+    """Expand force columns and electron-phonon vertices into one target q."""
     # Each rotated seed is a linear combination of target Cartesian directions.
     # A right inverse both resolves the components and averages redundant images.
     maps = [displacement(op, q) for op in ops]
@@ -145,19 +146,29 @@ def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics):
         raise ValueError("Incomplete symmetry expansion of DFPT displacements")
     phi = np.zeros((n, n), complex)
     D = np.zeros((n, *vertices.shape[1:]), complex)
+    D_pulay = np.zeros_like(D) if pulay_vertices is not None else None
+    dmu = np.zeros((n, *np.shape(dmu_seeds)[1:]), complex) if dmu_seeds is not None else None
     errors = np.zeros((n, 3))
     for op, d, coeff in zip(ops, maps, np.split(weights, len(ops))):
         phi += d @ columns @ coeff
+        if dmu is not None:
+            # Chemical potential is crystal-invariant; only q=0 A_1g components survive.
+            dmu += np.tensordot(coeff.T, dmu_seeds, axes=([1], [0]))
         # C(gk) T(k) = U(k) C(k). Keep both band maps, including arbitrary
         # phases and rotations in degenerate spaces at the two endpoints.
         t = band_map(g, op)
         left, right = t[partner], t.conj().swapaxes(-1, -2)
-        for v, row, residual in zip(vertices, coeff, diagnostics[:, 1:]):
+        for idx, (v, row, residual) in enumerate(zip(vertices, coeff, diagnostics[:, 1:])):
             rotated = left @ v @ right
+            rotated_pulay = left @ pulay_vertices[idx] @ right if D_pulay is not None else None
             for j in np.flatnonzero(abs(row) > 1e-12):
                 D[j, op.targets] += row[j]*rotated
+                if D_pulay is not None:
+                    D_pulay[j, op.targets] += row[j]*rotated_pulay
                 errors[j] = np.maximum(errors[j], residual)
-    return phi, D, errors
+    if pulay_vertices is None and dmu_seeds is None:
+        return phi, D, errors
+    return phi, D, errors, D_pulay, dmu
 
 
 def displaced_operations(wave, cell, atom, axis, dp):

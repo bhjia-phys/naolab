@@ -47,6 +47,61 @@ def _profile(x, method):
     return f, correction
 
 
+def profile_derivative(x, method):
+    """Derivative df/dx of the single-state smearing profile f(x) for x = (mu - epsilon)/width."""
+    x = np.asarray(x, dtype=float)
+    if method == "fd":
+        f = expit(x)
+        return f*(1. - f)
+    if method == "mv":
+        y = x - 1./np.sqrt(2.)
+        return (np.sqrt(2.) - 2.*y)*np.exp(-y*y)/np.sqrt(2.*np.pi)
+    g = np.exp(-x*x)/np.sqrt(np.pi)
+    if method == "gauss":
+        return g
+    if method == "mp":
+        return (1.5 - x*x)*g
+    if method == "mp2":
+        return (1.875 - 2.5*x*x + .5*x**4)*g
+    raise ValueError(f"Unknown smearing method {method}")
+
+
+def occupation_divided_difference(e_final, e_initial, mu, width, method):
+    """Smooth divided difference (f(e_initial) - f(e_final))/(e_initial - e_final) in 1/Ry.
+
+    At coincident energies this equals df(e)/de = -profile_derivative((mu - e)/width)/width.
+    """
+    e_m = np.asarray(e_final, dtype=float)
+    e_n = np.asarray(e_initial, dtype=float)
+    if not (np.isfinite(width) and width > 0 and np.isfinite(mu)):
+        raise ValueError("Metallic divided difference requires finite mu and positive width")
+    xm = (mu - e_m)/width
+    xn = (mu - e_n)/width
+    delta = e_n - e_m
+    near = np.abs(delta) <= np.cbrt(np.finfo(float).eps)*width
+    xmid = .5*(xm + xn)
+    slope = -profile_derivative(xmid, method)/width
+    if np.all(near):
+        return np.array(slope, dtype=float, copy=True)
+    if method in ("fd", "gauss"):
+        # Symmetric profiles satisfy f(x) + f(-x) = 1; evaluate in the empty
+        # tail when both levels lie below mu to avoid 1 - 1 cancellation.
+        fm_tail = _profile(-np.abs(xm), method)[0]
+        fn_tail = _profile(-np.abs(xn), method)[0]
+        diff = np.where(
+            xm > 0.,
+            np.where(xn > 0., fm_tail - fn_tail, fn_tail + fm_tail - 1.),
+            np.where(xn > 0., 1. - fn_tail - fm_tail, fn_tail - fm_tail),
+        )
+    else:
+        fn = _profile(xn, method)[0]
+        fm = _profile(xm, method)[0]
+        diff = fn - fm
+    out = np.array(slope, dtype=float, copy=True)
+    np.divide(diff, delta, out=out, where=~near)
+    return out
+
+
 def occupations(e, weights, ne, method, width, *, degeneracy=2):
     """Solve one electron-number constraint over the k points and optional spin axis."""
     if not np.isfinite(e).all():

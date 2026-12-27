@@ -124,11 +124,13 @@ def collinear_xc(rho, sigma, functional, library=None, *, order=1, alpha=0., ome
         ids = (1, 9)
     elif functional in ("pbe", "pbe0") and sigma is not None:
         ids = (101, 130)
+    elif functional == "pbesol" and sigma is not None:
+        ids = (116, 133)
     elif functional == "hse" and sigma is not None:
         return _coefficients(rho, sigma, 428, library, order, 1e-10, (alpha, omega, omega),
                              energy=True, polarized=True)
     else:
-        raise ValueError("Expect LDA without sigma or PBE with (uu, ud, dd) gradients")
+        raise ValueError("Expect LDA without sigma or PBE/PBEsol with (uu, ud, dd) gradients")
     x, c = (_coefficients(rho, sigma, fid, library, order, 1e-10, energy=True, polarized=True)
             for fid in ids)
     return tuple((1-alpha)*a+b for a, b in zip(x, c))
@@ -146,14 +148,14 @@ def ground_state_xc(rho, sigma, functional, libxc=None, *, alpha=0., omega=.11):
         ids = (1, 9)  # Slater exchange, Perdew-Zunger correlation
     elif functional == "hse" and sigma is not None:
         return _coefficients(rho, sigma, 428, libxc, 1, 1e-10, (alpha, omega, omega), energy=True)
-    elif functional in ("pbe", "pbe0"):
+    elif functional in ("pbe", "pbesol", "pbe0"):
         if sigma is None:
-            raise ValueError("PBE needs the squared density gradient")
+            raise ValueError("PBE/PBEsol needs the squared density gradient")
         if np.shape(sigma) != np.shape(rho):
             raise ValueError("rho and sigma must have the same grid shape")
         active = (np.asarray(rho) > 1e-6) & (np.asarray(sigma) >= 1e-10)
         sigma = np.where(active, sigma, 0.)
-        ids = (101, 130)
+        ids = (116, 133) if functional == "pbesol" else (101, 130)
     else:
         raise ValueError(f"Unsupported ground-state XC functional {functional}")
     x, c = (_coefficients(rho, sigma, fid, libxc, 1, 1e-10, energy=True) for fid in ids)
@@ -178,16 +180,19 @@ def hse_coefficients(rho, sigma, alpha, omega, libxc, order, density_threshold):
     return _coefficients(rho, sigma, 428, libxc, order, density_threshold, (alpha, omega, omega))
 
 
-def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0.):
-    """Local PBE or PBE0 derivatives, with fraction alpha of PBE exchange removed."""
-    x = _coefficients(rho, sigma, 101, libxc, order, density_threshold)
-    c = _coefficients(rho, sigma, 130, libxc, order, density_threshold)
+def pbe_coefficients(rho, sigma, libxc, order, density_threshold, *, alpha=0., functional="pbe"):
+    """Local PBE, PBEsol or PBE0 derivatives, with fraction alpha of GGA exchange removed."""
+    if functional not in ("pbe", "pbesol", "pbe0"):
+        raise ValueError(f"Unsupported PBE-family functional {functional}")
+    ix, ic = (116, 133) if functional == "pbesol" else (101, 130)
+    x = _coefficients(rho, sigma, ix, libxc, order, density_threshold)
+    c = _coefficients(rho, sigma, ic, libxc, order, density_threshold)
     return tuple((1-alpha)*left + right for left, right in zip(x, c))
 
 
-def pbe_derivatives(rho, sigma, libxc=None, *, alpha=0.):
-    """PBE/PBE0 local response (v_sigma, f_rhorho, f_rhosigma, f_sigmasigma)."""
-    return pbe_coefficients(rho, sigma, libxc, 2, 1e-14, alpha=alpha)[1:]
+def pbe_derivatives(rho, sigma, libxc=None, *, alpha=0., functional="pbe"):
+    """PBE/PBEsol/PBE0 local response (v_sigma, f_rhorho, f_rhosigma, f_sigmasigma)."""
+    return pbe_coefficients(rho, sigma, libxc, 2, 1e-14, alpha=alpha, functional=functional)[1:]
 
 
 def hse_derivatives(rho, sigma, alpha, omega, libxc=None):
