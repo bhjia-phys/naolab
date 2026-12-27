@@ -1,5 +1,6 @@
 """Harmonic force response and mass-normalized electron–phonon matrix elements."""
 from fractions import Fraction
+from functools import cached_property
 from itertools import product
 from math import prod
 
@@ -8,27 +9,14 @@ from pyabacus.ModuleGint import GridIntegrator, LocalIonicPotential
 from scipy.constants import physical_constants
 
 from ao import density as ao_density, fvl, pack_density, two_center_force
-from electrostatics import ion_force
 from linalg import hermitian_eigenpairs
-from xc.fields import LocalXC
+from periodic.bloch import FourierGrid
+from periodic.ewald import ion_force
+from periodic.mesh import folded_kpoints, same_q
+from symbasis.group import orbital_map
 from xc.core import CoreCharge
-from .fields import FourierGrid
-from .symmetry import cell_operations, displaced_operations, orbital_map
-
-
-def folded_kpoints(kpoints, repeat):
-    """Supercell k representatives and the primitive-to-supercell index map."""
-    reps, group = [], []
-    for point in kpoints * repeat:
-        for i, representative in enumerate(reps):
-            diff = point - representative
-            if np.max(abs(diff-np.rint(diff))) < 5e-8:
-                break
-        else:
-            i = len(reps)
-            reps.append(point-np.rint(point))
-        group.append(i)
-    return np.array(reps), np.asarray(group)
+from xc.fields import LocalXC
+from .symmetry import cell_operations, displaced_operations
 
 
 class Supercell:
@@ -88,19 +76,42 @@ class ForceResponse(Supercell):
             raise ValueError(f"Force evaluation needs a commensurate diagonal supercell within {max_cells} cells")
         super().__init__(g, repeat)
         self.phase = np.exp(2j*np.pi*(self.cells @ wave.q))
-        self.self_inverse = np.max(abs(2*wave.q-np.rint(2*wave.q))) < 2e-8
+        self.self_inverse = same_q(wave.q, -wave.q, tol=2e-8)
         self.charges = np.tile(g.charges, len(self.cells))
         self.mesh = tuple(self.repeat*g.mesh)
         self.fft = FourierGrid(self.mesh, self.lattice, g.cutoff, np.zeros(3))
-        self.p = np.array([self.fold(ch.p, np.arange(len(g.k))) for ch in g.channels])
-        self.w = np.array([self.fold(ch.w, np.arange(len(g.k))) for ch in g.channels])
         self.core = (CoreCharge(self.fft, abs(np.linalg.det(self.lattice)), g.upf, g.rcut)
                      if g.nlcc else None)
 
+    @cached_property
+    def p(self):
+        return np.array([self.fold(ch.p, np.arange(len(self.g.k))) for ch in self.g.channels])
+
+    @cached_property
+    def w(self):
+        return np.array([self.fold(ch.w, np.arange(len(self.g.k))) for ch in self.g.channels])
+
+    def _cosine_channel(self, blocks, idx):
+        folded = self.fold(self.g.split(blocks)[idx], self.wave.partner)
+        return (folded + folded.conj().swapaxes(-1, -2))/2
+
+    def _folded_step(self, attr, dm_blocks, signed_step):
+        zero = np.arange(len(self.g.k))
+        cached = self.__dict__.get(attr)
+        out = []
+        for idx, (ch, dm) in enumerate(zip(self.g.channels, self.g.split(dm_blocks))):
+            folded = self.fold(dm, self.wave.partner)
+            step_mat = signed_step*(folded + folded.conj().swapaxes(-1, -2))/2
+            base = cached[idx] if cached is not None else self.fold(getattr(ch, attr), zero)
+            step_mat += base
+            out.append(step_mat)
+        return np.array(out)
+
     def force(self, sites, p, w, *, operations=(), ne=None):
         g = self.g
+        p = p() if callable(p) else p
         if g.nchannels == 1 and p.ndim == 3:
-            p, w = p[None], w[None]
+            p = p[None]
         grid = GridIntegrator(self.lattice, sites, self.species, g.basis, self.mesh)
         offsets = np.cumsum([0]+[len(g.tables.orbitals[it]) for it in self.species])
         packed = [pack_density(grid, block, offsets, kpoints=self.super_k) for block in g.charge_matrix(p)]
@@ -117,7 +128,7 @@ class ForceResponse(Supercell):
         common = ions.field + self.fft.hartree(total).real.reshape(self.mesh)
         force = ion_force(self.lattice, sites, self.charges) + ions.force(total)
         if len(operations) > 1:
-            from lr.domain import GridDomain
+            from periodic.domain import GridDomain
             from symbasis.derivatives import symmetric_grid_forces
             from symbasis.grid import GridOrbits
             orbits = GridOrbits(GridDomain(self.mesh), operations, np.zeros(3))
@@ -131,13 +142,22 @@ class ForceResponse(Supercell):
                 force += fvl(grid, common+vxc, dm, packed=True)
         if self.core is not None:
             force += self.core.force(sites, self.species, xc.v.mean(axis=0))
+        del packed, grid, ions, xc, common, rho, total
         if g.alpha:
             from .exchange import Fock
             exx = Fock(g, self.lattice, sites, self.species, self.super_k, derivatives=True,
                        low_rank_exchange=self.wave.low_rank_exchange)
             force += exx.force(p[0]*len(self.super_k), operations=operations)
-        return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k,
-                                        p.sum(axis=0), w.sum(axis=0))
+        p_sum = p[0] if len(p) == 1 else p.sum(axis=0)
+        del p
+        force += two_center_force(g.tables, self.lattice, sites, self.species, self.super_k, p_sum, None)
+        del p_sum
+        w = w() if callable(w) else w
+        if g.nchannels == 1 and w.ndim == 3:
+            w = w[None]
+        w_sum = w[0] if len(w) == 1 else w.sum(axis=0)
+        del w
+        return force + two_center_force(g.tables, self.lattice, sites, self.species, self.super_k, None, w_sum)
 
     def _reverse(self, atom, axis, response, plus):
         """Transform the positive-step force when the entire tangent reverses."""
@@ -165,24 +185,26 @@ class ForceResponse(Supercell):
     def column(self, atom, axis, response, step):
         if not np.isfinite(step) or step <= 0:
             raise ValueError("Force differentiation step must be finite and positive (Bohr)")
-        def cosine(blocks):
-            folded = np.array([self.fold(d, self.wave.partner) for d in self.g.split(blocks)])
-            return (folded + folded.conj().swapaxes(-1, -2))/2
-        dp, dw = cosine(response.dp), cosine(response.dw)
         u = np.zeros((len(self.cells), len(self.g.sites), 3))
         u[:, atom, axis] = self.phase.real
         u = u.reshape(-1, 3)
         operations = ()
         if self.wave.symmetry_derivatives:
-            operations = displaced_operations(self.wave, self, atom, axis, dp[0])
+            dp0 = self._cosine_channel(response.dp, 0)
+            operations = displaced_operations(self.wave, self, atom, axis, dp0)
+            del dp0
         dne = getattr(response, "dne", None)
         ne_plus = [ch.ne + step*float(np.real(dn)) for ch, dn in zip(self.g.channels, dne)] if dne is not None else None
         ne_minus = [ch.ne - step*float(np.real(dn)) for ch, dn in zip(self.g.channels, dne)] if dne is not None else None
-        plus = self.force(self.sites + step*u, self.p + step*dp, self.w + step*dw,
+        plus = self.force(self.sites + step*u,
+                          lambda: self._folded_step("p", response.dp, +step),
+                          lambda: self._folded_step("w", response.dw, +step),
                           operations=operations, ne=ne_plus)
         minus = self._reverse(atom, axis, response, plus) if self.wave.little_group else None
         if minus is None:
-            minus = self.force(self.sites - step*u, self.p - step*dp, self.w - step*dw,
+            minus = self.force(self.sites - step*u,
+                               lambda: self._folded_step("p", response.dp, -step),
+                               lambda: self._folded_step("w", response.dw, -step),
                                operations=operations, ne=ne_minus)
         df = (plus-minus).reshape(len(self.cells), -1) / (2*step)
         scale = 1 if self.self_inverse else 2

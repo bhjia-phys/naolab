@@ -4,9 +4,11 @@ from functools import cached_property
 import numpy as np
 
 from ao import fold_blocks
-from ao.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
-from ao.products import PairProducts
-from ao.ri import bvk_mesh, density_blocks, fit_periodic
+from periodic.mesh import bvk_mesh
+from ri.integrals import density_blocks, fit_periodic
+from ri.low_rank import Factors, RIBlocks, exchange_matrix, factor_density
+from ri.products import PairProducts
+from symbasis.bonds import bond_orbits
 from symbasis.force_orbits import BondOrbits, derivative_pairs, displacement_line, project_derivative, ri_operations
 from .phonons import Supercell
 from .symmetry import cell_operations
@@ -123,34 +125,21 @@ class ExchangeSectors:
     """Orbits of cell blocks for one displacement, including its translation character."""
     def __init__(self, wave, cell, atom, axis):
         self.period = cell.exx.period
-        actions = {}
-        for action in cell_operations(wave, cell, atom, axis, self.period):
-            actions.setdefault(id(action.primitive), []).append(action)
+        actions = list(cell_operations(wave, cell, atom, axis, self.period))
         if not actions:
             raise ValueError("No compatible action for exchange reduction")
-        nat = len(cell.sites)
         self.orbits = {}
-        seen = set()
-        for i, j, *r in np.ndindex(nat, nat, *self.period):
-            key = (i, j, tuple(r))
-            if key in seen:
-                continue
-            images = []
-            for copies in actions.values():
-                rot = copies[0].primitive.rotations
-                translations = []
-                for action in copies:
-                    a, b = action.perm[i], action.perm[j]
-                    shift = action.w @ r + action.shift[j] - action.shift[i]
-                    translations.append(((a, b, tuple(shift % self.period)), action.character, False))
-                    if wave.real_gmres:
-                        translations.append(((b, a, tuple(-shift % self.period)), action.character, True))
-                images.append((rot[i % len(rot)], rot[j % len(rot)], translations))
-            targets = {target for _, _, copies in images for target, _, _ in copies}
-            if key not in targets or not targets.isdisjoint(seen):
-                raise ValueError("Inconsistent DFPT exchange orbits")
-            seen.update(targets)
-            self.orbits[key] = images
+        for key, images in bond_orbits(actions, self.period, reverse=wave.real_gmres):
+            i, j, _ = key
+            # Translations of one primitive operation share both orbital rotations.
+            grouped = {}
+            for target, moves in images.items():
+                for index, transpose, _ in moves:
+                    action = actions[index]
+                    rot = action.primitive.rotations
+                    group = grouped.setdefault(id(action.primitive), (rot[i % len(rot)], rot[j % len(rot)], []))
+                    group[2].append((target, action.character, transpose))
+            self.orbits[key] = list(grouped.values())
 
     def project(self, blocks):
         """Average arbitrary Krylov probes into the displacement symmetry subspace."""

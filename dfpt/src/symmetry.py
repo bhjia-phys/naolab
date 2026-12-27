@@ -3,12 +3,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from periodic.mesh import same_q
+from symbasis.bonds import periodic_rotation
 from symbasis.group import orbital_map, scalar_operations
 
 
 def _same(q, p):
-    delta = q-p
-    return np.max(abs(delta-np.rint(delta))) < 1e-8
+    return same_q(q, p, tol=1e-8)
 
 
 def image_q(op, q):
@@ -40,11 +41,8 @@ def cell_operations(wave, cell, atom, axis, period=None):
             continue
         # A diagonal commensurate supercell can be larger than the primitive
         # translation kernel of q. Require a genuine automorphism of both tori.
-        scaled = op.w*repeat
-        if np.any(scaled % repeat[:, None]):
-            continue
-        w = scaled//repeat[:, None]
-        if period is not None and np.any((w*period) % period[:, None]):
+        w = periodic_rotation(op.w, repeat)
+        if w is None or (period is not None and periodic_rotation(w, period) is None):
             continue
         moved = (cell.cells @ op.w.T)[:, None, :] + op.shift
         for translation in cell.cells:
@@ -69,6 +67,11 @@ def _operations(g):
                            atol=1e-6, rtol=1e-6):
             raise ValueError("Ground-state density breaks crystal symmetry; disable DFPT symmetry")
         yield op
+
+
+def band_map(g, op):
+    """Full KS sewing matrix C(gk) B(k) = U(k) C(k), for a unitary operation."""
+    return np.linalg.solve(g.c[op.targets], orbital_map(op, g.k) @ g.c)
 
 
 def _seeds(little):
@@ -132,7 +135,7 @@ def stars(g, points, repeats, symmetry):
 
 def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
             pulay_vertices=None, dmu_seeds=None):
-    """Expand force columns and fixed-orbital vertices into one target q."""
+    """Expand force columns and electron-phonon vertices into one target q."""
     # Each rotated seed is a linear combination of target Cartesian directions.
     # A right inverse both resolves the components and averages redundant images.
     maps = [displacement(op, q) for op in ops]
@@ -153,7 +156,7 @@ def restore(g, q, partner, seeds, ops, columns, vertices, diagnostics, *,
             dmu += np.tensordot(coeff.T, dmu_seeds, axes=([1], [0]))
         # C(gk) T(k) = U(k) C(k). Keep both band maps, including arbitrary
         # phases and rotations in degenerate spaces at the two endpoints.
-        t = np.linalg.solve(g.c[op.targets], orbital_map(op, g.k) @ g.c)
+        t = band_map(g, op)
         left, right = t[partner], t.conj().swapaxes(-1, -2)
         for idx, (v, row, residual) in enumerate(zip(vertices, coeff, diagnostics[:, 1:])):
             rotated = left @ v @ right
@@ -180,8 +183,7 @@ def displaced_operations(wave, cell, atom, axis, dp):
         if action.character != 1:
             continue
         op = action.primitive
-        delta = (k @ np.linalg.inv(action.w))[:, None, :] - k
-        matches = np.max(abs(delta-np.rint(delta)), axis=2) < 1.e-8
+        matches = _same((k @ np.linalg.inv(action.w))[:, None, :], k)
         if not np.all(matches.sum(axis=0) == 1) or not np.all(matches.sum(axis=1) == 1):
             continue
         lifted = Operation(action.w, (op.t+action.translation)/cell.repeat, op.q,

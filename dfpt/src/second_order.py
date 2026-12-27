@@ -10,10 +10,14 @@ import numpy as np
 from scipy.constants import angstrom, physical_constants
 
 from abacus_io import read_upf_header, save_result
-from ao.low_rank import add_low_rank_argument
-from ao.two_center import bloch_block, image_phases
-from bloch import k_partners
+from ao.two_center import bloch_block
+from linalg.parallel import get_comm, root_call
+from periodic.images import image_phases
+from periodic.mesh import k_partners
+from ri.options import add_low_rank_argument
 from dft import run_scf
+from .displacement_cache import DisplacementCache
+from .displacements import DisplacementPlan
 from .ground import GroundState
 from .phonons import Supercell, inverse_sqrt_mass
 
@@ -30,10 +34,15 @@ class FiniteDisplacements:
 
     q is the complete Gamma-centred phonon mesh in any order. The electronic
     mesh may be finer. step is a Cartesian displacement in Bohr.
+    symmetry reuses signed Cartesian stencils. symmetry_directions includes
+    that reduction and spans the Hessian with rotated Cartesian derivatives.
+    scf_symmetry finds the residual space group of each actual supercell.
+    cache_dir checkpoints each representative's signed sums in the KS basis.
     """
 
     def __init__(self, ground, q, *, step=DEFAULT_STEP, scf_tol=1e-11, maxiter=100,
-                 mixing=.4, max_cells=64):
+                 mixing=.4, max_cells=64, symmetry=False, symmetry_directions=False, scf_symmetry=False,
+                 cache_dir=None):
         self.g = g = ground
         q = np.asarray(q)
         if (q.ndim != 2 or q.shape[1] != 3 or not len(q) or q.dtype.kind not in "fiu"
@@ -53,10 +62,16 @@ class FiniteDisplacements:
         self.plus = np.array([k_partners(q, np.ones(n)/n, t) for t in q])
         self.partner = np.array([k_partners(g.k, g.weights, t) for t in q])
         self.sc = Supercell(g, rep)
+        self.plan = DisplacementPlan(self.sc, q, self.partner, symmetry, directions=symmetry_directions)
         self.cells = self.sc.cells
         self.phase = np.exp(2j*np.pi*(q @ self.cells.T))
         self.sites = self.sc.sites.reshape(n, -1, 3)
         self.step = float(step)
+        if scf_symmetry and g.nspin != 1:
+            raise ValueError("Displaced SCF symmetry requires nspin=1")
+        self.scf_symmetry = scf_symmetry
+        self.scf_kpoints = []
+        self.scf_exchange_blocks = []
         self.scf_count = 0
         self._undistorted = None
         # Use the same initial valence density for both signs. The three
@@ -69,12 +84,15 @@ class FiniteDisplacements:
         weights = np.bincount(group, weights=g.weights)
         self.kpt = f"K_POINTS\n{len(k)}\nDirect\n" + _rows(np.column_stack((k, weights)))
         # run_scf also solves for the first empty band to check the gap.
-        controls = dict(basis_type="lcao", dft_functional=g.functional, symmetry=-1, nspin=g.nspin,
+        controls = dict(basis_type="lcao", dft_functional=g.functional, nspin=g.nspin,
+                        symmetry=1 if scf_symmetry else -1,
                         smearing_method="fixed", nbands=max(g.counts)*n, ecutrho=g.cutoff,
                         pseudo_rcut=g.rcut, scf_thr=scf_tol, scf_nmax=maxiter, mixing_beta=mixing)
         controls.update(zip(("nx", "ny", "nz"), rep*g.mesh))
         if g.functional == "pbe0":
             controls["exx_fock_alpha"] = g.alpha
+            if scf_symmetry and g.alpha and g.low_rank_exchange != "all":
+                controls["exx_symmetry_realspace"] = 1
             # Carry the resolved RI tables and screening into every refit.
             for key in ("lcao_ecut", "lcao_dr", "lcao_dk", "lcao_rmax", "exx_singularity_correction",
                         "exx_pca_threshold", "exx_cs_inv_thr", "exx_ccp_rmesh_times",
@@ -98,6 +116,9 @@ class FiniteDisplacements:
             self.header += "ABFS_ORBITAL\n"+"".join(f"{Path(p).resolve()}\n" for p in g.auxiliary)
         self.header += "LATTICE_CONSTANT\n1.0\nLATTICE_VECTORS\n"+_rows(rep[:, None]*g.lattice)
         self.header += "ATOMIC_POSITIONS\nCartesian\n"
+        self.cached_samples = 0
+        self.cache = (None if cache_dir is None else
+                      DisplacementCache(cache_dir, self.plan, self.step, controls))
 
     def _potentials(self, u):
         g = self.g
@@ -109,9 +130,17 @@ class FiniteDisplacements:
             case = Path(tmp)
             for name, content in (("INPUT", self.inputs), ("KPT", self.kpt), ("STRU", stru)):
                 (case/name).write_text(content)
+            # Discover the subgroup of this STRU, including possible supercell
+            # translations. Keep the search tolerance below the displacement.
+            amplitude = np.max(abs(u))
+            tol = min(1.e-6, .01*(amplitude or self.step))
             state = run_scf(case, libxc=g.libxc, initial_density=self.initial, return_potential=True,
-                            low_rank_exchange=g.low_rank_exchange)
+                            low_rank_exchange=g.low_rank_exchange, symmetry_tol=tol)
         self.scf_count += 1
+        if self.scf_symmetry:
+            self.scf_kpoints.append(len(state["irreducible_indices"]))
+            if "exchange_blocks" in state:
+                self.scf_exchange_blocks.append((state["irreducible_exchange_blocks"], state["exchange_blocks"]))
         if not state["converged"]:
             raise RuntimeError(f"Displaced SCF failed at indices {np.argwhere(u).tolist()}, "
                                f"residual {state['residual']:.3g}")
@@ -182,8 +211,13 @@ class FiniteDisplacements:
         u = np.asarray(u)
         if u.shape != self.sites.shape or u.dtype.kind not in "fiu" or not np.isfinite(u).all():
             raise ValueError("Expected real finite displacements [cell,atom,axis]")
+        if self._undistorted is None and self.cache is not None:
+            self._undistorted = self.cache.load_reference()
         if self._undistorted is None:
-            self._undistorted = self._potentials(np.zeros_like(self.sites))
+            reference = self._potentials(np.zeros_like(self.sites))
+            if self.cache is not None:
+                self.cache.save_reference(*reference)
+            self._undistorted = reference
         local0, fock0 = self._undistorted
         local, fock = self._potentials(u)
         local = local-local0
@@ -228,20 +262,62 @@ class FiniteDisplacements:
 
         i and j are 3*atom+axis. Leading index is total transfer t = q+q'.
         """
-        h = self.step
         nc, nat, _ = self.sites.shape
         if not (0 <= cell < nc and 0 <= i < 3*nat and 0 <= j < 3*nat):
             raise IndexError("Cell or Cartesian coordinate out of range")
-        u = np.zeros_like(self.sites)
-        v = np.zeros_like(u)
-        u.reshape(nc, -1)[cell, i] = h
-        if cell == 0 and i == j:
-            plus, minus = self.potential_change(u), self.potential_change(-u)
-            return (plus+minus)/h**2, (plus-minus)/(2*h)
-        v.reshape(nc, -1)[0, j] = h
-        mixed = (self.potential_change(u+v) + self.potential_change(-u-v)
-                 - self.potential_change(u-v) - self.potential_change(v-u))
-        return mixed/(4*h**2), None
+        return self._evaluate(self.plan.stencil((cell, i, j)))
+
+    @property
+    def planned_scf_count(self):
+        """Number of supercell solves for one complete Hessian, including equilibrium."""
+        return 1 + sum(len(stencil.samples) for stencil in self.plan)
+
+    def populate_cache(self):
+        """Finish the electronic representatives without allocating the full Hessian."""
+        if self.cache is None:
+            raise ValueError("populate_cache requires cache_dir")
+        for stencil in self.plan:
+            self._signed_sums(stencil)
+
+    def _evaluate(self, stencil):
+        second, first = self._signed_sums(stencil)
+        if first is not None:
+            return second/self.step**2, first/(2*self.step)
+        return second/(4*self.step**2), None
+
+    def _signed_sums(self, stencil):
+        """Accumulate all signs for one independent Cartesian derivative."""
+        cell, i, j = stencil.pair
+        diagonal = cell == 0 and i == j
+        h = self.step
+        done, second, first = 0, None, None
+        if self.cache is not None:
+            saved = self.cache.load_group(stencil)
+            if saved is not None:
+                done, second, first = saved
+                self.cached_samples += done
+        for (s, t), images in stencil.samples[done:]:
+            u = np.zeros_like(self.sites)
+            flat = u.reshape(len(self.cells), -1)
+            flat[cell, i] = s*h
+            if not diagonal:
+                flat[0, j] = t*h
+            value = self.potential_change(u)
+            if second is None:
+                second = np.zeros_like(value)
+                if diagonal:
+                    first = np.zeros_like(value)
+            for (a, b), move in images.items():
+                block = self.plan.rotate(value, move)
+                second += (a*b)*block
+                if diagonal:
+                    first += a*block
+            # Publish only after a converged SCF and all its symmetry images.
+            # Keep sums unscaled so a restart uses the same arithmetic order.
+            done += 1
+            if self.cache is not None:
+                self.cache.save_group(stencil, done, second, first)
+        return second, first
 
     def check_response(self, i, d):
         """Require the same equilibrium state and k partners for the two phonon legs."""
@@ -260,7 +336,7 @@ class FiniteDisplacements:
         """Return D2[q,q',i,j,...] and D_fd[q,i,...] in Ry/Bohr² and Ry/Bohr."""
         n, m = len(self.q), 3*len(self.g.sites)
         tail = (*self.g.e.shape, self.g.e.shape[-1])
-        first = np.empty((n, m, *tail), complex)
+        first = np.zeros((n, m, *tail), complex)
         return self._accumulate(tail, first=first), first
 
     def projected_modes(self, project, shape, omega2, eigenvectors, valid):
@@ -279,23 +355,26 @@ class FiniteDisplacements:
     def _accumulate(self, tail, *, first=None, project=None):
         n, m = len(self.q), 3*len(self.g.sites)
         second = np.zeros((n, n, m, m, *tail), complex)
-        for r, cell in enumerate(self.cells):
-            reverse = np.ravel_multi_index((-cell) % self.repeat, self.repeat)
-            for i in range(m):
-                # Exchange (R,i,j) with (-R,j,i) and translate to the reference cell.
-                for j in range(i + int(r > reverse), m):
-                    d2, d1 = self.derivative(r, i, j)
-                    if first is not None and d1 is not None:
-                        first[:, i] = d1
-                    if project is not None:
-                        d2 = np.stack([project(t, block) for t, block in zip(self.q, d2)])
-                        if d2.shape != (n, *tail):
-                            raise ValueError("Inconsistent projected derivative shape")
-                    term = self.phase[:, r].reshape(n, 1, *(1,)*len(tail))*d2[self.plus]
-                    if i == j and r == reverse:
-                        term *= .5
-                    second[:, :, i, j] += term
-                    second[:, :, j, i] += term.swapaxes(0, 1)
+        for stencil in self.plan:
+            d2, d1 = self._evaluate(stencil)
+            for move, outputs, linear in stencil.images:
+                if first is not None and linear:
+                    rotated = self.plan.rotate(d1, move)
+                    for i, weight in linear:
+                        first[:, i] += weight*rotated
+                block = self.plan.rotate(d2, move)
+                if project is not None:
+                    block = np.stack([project(t, v) for t, v in zip(self.q, block)])
+                    if block.shape != (n, *tail):
+                        raise ValueError("Inconsistent projected derivative shape")
+                for r, i, j, weight in outputs:
+                    # Exchange (R,i,j) with (-R,j,i) and translate back to cell zero.
+                    if i == j and r == self.plan.reverse[r]:
+                        weight *= .5
+                    for a in range(n):
+                        term = (weight*self.phase[a, r])*block[self.plus[a]]
+                        second[a, :, i, j] += term
+                        second[:, a, j, i] += term
         return second
 
 
@@ -333,20 +412,25 @@ def _contract(second, z, *, inplace=False):
     return out
 
 
+def _prepare(ground, responses, options):
+    # Keep phonon modes and provenance, never the first-order electronic tensors.
+    keys = ("q", "k", "k_weights", "band_energy_Ry", "lattice_bohr", "positions_bohr", "masses_u",
+            "functional", "exx_alpha", "nspin", "k_plus_q", "eigenvectors", "omega2_au", "valid_mode")
+    data = [{key: d[key] for key in keys if key in d} for d in responses]
+    fd = FiniteDisplacements(ground, [d["q"] for d in data], **options)
+    for i, d in enumerate(data):
+        fd.check_response(i, d)
+    return fd, data
+
+
 def calculate(ground, responses, **options):
     """Return two-phonon matrices for all ordered q pairs in the order of responses.
 
     Pass one dfpt.run.calculate dictionary per phonon momentum. The returned
     g2_Ry[q,q',nu,nu',...,k,m,n] transfers q+q' and vanishes on excluded modes.
     """
-    # Keep phonon modes and provenance, never the first-order electronic tensors.
-    keys = ("q", "k", "k_weights", "band_energy_Ry", "lattice_bohr", "positions_bohr", "masses_u",
-            "functional", "exx_alpha", "nspin", "k_plus_q", "eigenvectors", "omega2_au", "valid_mode")
-    data = [{key: d[key] for key in keys if key in d} for d in responses]
-    fd = FiniteDisplacements(ground, [d["q"] for d in data], **options)
+    fd, data = _prepare(ground, responses, options)
     g = ground
-    for i, d in enumerate(data):
-        fd.check_response(i, d)
     e = np.stack([d["eigenvectors"] for d in data])
     w2 = np.stack([d["omega2_au"] for d in data])
     valid = np.stack([d["valid_mode"] for d in data])
@@ -358,20 +442,33 @@ def calculate(ground, responses, **options):
                 band_energy_Ry=g.e, masses_u=g.masses, lattice_bohr=g.lattice,
                 positions_bohr=g.sites, eigenvectors=e, omega2_au=w2, valid_mode=valid,
                 D2_Ry_per_bohr2=second, D_fd_Ry_per_bohr=first, g2_Ry=g2,
-                supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count)
+                supercell=fd.repeat, step_bohr=fd.step, scf_count=fd.scf_count, cached_samples=fd.cached_samples,
+                symmetry=bool(fd.plan.ops), symmetry_directions=fd.plan.directions,
+                scf_symmetry=fd.scf_symmetry, scf_kpoints=np.array(fd.scf_kpoints, int),
+                scf_exchange_blocks=np.array(fd.scf_exchange_blocks, int).reshape(-1, 2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scf", type=Path, help="Full-band SCF NPZ")
     parser.add_argument("responses", type=Path, nargs="+", help="First-order DFPT NPZs")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, help="Write full Cartesian and mode electronic tensors")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="Resume electronic displacement groups here. Omit --output to only fill the cache")
     parser.add_argument("--step", type=float, default=DEFAULT_STEP, help="Displacement in Bohr")
     parser.add_argument("--scf-tol", type=float, default=1e-11)
+    parser.add_argument("--scf-nmax", type=int, default=100, help="Maximum iterations per displaced SCF")
     parser.add_argument("--max-cells", type=int, default=64)
+    parser.add_argument("--symmetry", action="store_true", help="Reuse symmetry-equivalent scalar displacements")
+    parser.add_argument("--symmetry-directions", action="store_true",
+                        help="Also span Cartesian derivative pairs with rotated directions")
+    parser.add_argument("--scf-symmetry", action="store_true",
+                        help="Reduce k points and native exchange blocks within each scalar supercell SCF")
     parser.add_argument("--libxc")
     add_low_rank_argument(parser, forces=False)
     args = parser.parse_args()
+    if args.output is None and args.cache_dir is None:
+        parser.error("provide --output or --cache-dir")
     with np.load(args.scf, allow_pickle=False) as state:
         ground = GroundState.from_scf(state, args.libxc, low_rank_exchange=args.low_rank_exchange)
 
@@ -380,9 +477,23 @@ def main():
             with np.load(path, allow_pickle=False) as data:
                 yield data
 
-    result = calculate(ground, responses(), step=args.step, scf_tol=args.scf_tol, max_cells=args.max_cells)
-    save_result(args.output, result)
-    print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs")
+    options = dict(step=args.step, scf_tol=args.scf_tol, maxiter=args.scf_nmax,
+                   max_cells=args.max_cells, symmetry=args.symmetry,
+                   symmetry_directions=args.symmetry_directions, scf_symmetry=args.scf_symmetry,
+                   cache_dir=args.cache_dir)
+    comm = get_comm()
+    if args.output is None:
+        fd, _ = _prepare(ground, responses(), options)
+        fd.populate_cache()
+        if not comm.rank:
+            print(f"Filled {fd.cache.path} using {fd.scf_count} supercell SCFs, "
+                  f"reused {fd.cached_samples} displaced samples")
+        return
+    result = calculate(ground, responses(), **options)
+    root_call(comm, lambda: save_result(args.output, result))
+    if not comm.rank:
+        print(f"Wrote {args.output} using {result['scf_count']} supercell SCFs, "
+              f"reused {result['cached_samples']} displaced samples")
 
 
 if __name__ == "__main__":

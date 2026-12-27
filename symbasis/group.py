@@ -4,10 +4,21 @@ from functools import cached_property
 
 import numpy as np
 from scipy import sparse
+from scipy.linalg import block_diag
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from ao.harmonics import atom_rotations
+from pyabacus.ModuleBase import real_rotation
+
+
+def atom_rotations(shells, species, q):
+    """Lift a Cartesian rotation to ordered AO or RI shells, once per species.
+
+    shells[it] lists one angular momentum per radial channel, including repeats.
+    """
+    rotations = {l: real_rotation(l, q) for l in set().union(*shells.values())}
+    by_type = {it: block_diag(*(rotations[l] for l in ls)) for it, ls in shells.items()}
+    return tuple(by_type[it] for it in species)
 
 
 def _permutation(tree, points, tol):
@@ -58,7 +69,10 @@ class Operation:
     def orbital_map(self):
         offsets = np.cumsum([0]+[len(x) for x in self.rotations])
         order = np.concatenate([np.arange(offsets[i], offsets[i+1]) for i in np.argsort(self.perm)])
-        return sparse.block_diag(self.rotations, format="csr")[order]
+        result = sparse.block_diag(self.rotations, format="csr")[order]
+        # Dense atom blocks have exact zeros between different radial shells.
+        result.eliminate_zeros()
+        return result
 
     @cached_property
     def row_shift(self):
@@ -81,16 +95,27 @@ class Operation:
         return value
 
 
+def mesh_action(mesh, w, t):
+    """Return the integer grid rotation and shift, or None if no permutation exists."""
+    mesh = np.asarray(mesh)
+    scaled = mesh[:, None]*w
+    shift = mesh*t
+    if np.any(scaled % mesh) or np.max(abs(shift-np.rint(shift))) > 1.e-7:
+        return None
+    return (scaled//mesh).astype(int, copy=False), np.rint(shift).astype(int)
+
+
 def mesh_operations(g, basis, candidates, tol):
     """Intersect the crystal group with the weighted k mesh and the FFT mesh."""
     frac = g.sites @ np.linalg.inv(g.lattice)
     sites, points = _tree(frac), _tree(g.k)
     species = np.asarray(g.species)
+    shells = {it: [l for _, l, _, m in basis.orbital_indices(it) if m == 0] for it in set(species)}
     mesh = np.array(g.mesh)
     rotations = {}
     spinor = getattr(g, "spinor", False)
     for w, t, anti, flip in candidates:
-        if np.any((mesh[:, None]*w) % mesh) or np.max(abs(t*mesh-np.rint(t*mesh))) > 1.e-7:
+        if mesh_action(mesh, w, t) is None:
             continue
         image = (-1 if anti else 1)*g.k @ np.linalg.inv(w)
         indices = _permutation(points, image, 1.e-8)
@@ -106,7 +131,7 @@ def mesh_operations(g, basis, candidates, tol):
             continue
         key = w.tobytes()
         if key not in rotations:
-            rotations[key] = atom_rotations(basis, g.species, q)
+            rotations[key] = atom_rotations(shells, species, q)
         yield Operation(w, t, q, perm, shift, rotations[key], anti, flip, spinor, indices)
 
 

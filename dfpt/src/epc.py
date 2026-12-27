@@ -7,6 +7,7 @@ import numpy as np
 from scipy.constants import Boltzmann, electron_volt, physical_constants
 
 from dft.src.occupations import _profile, occupations, profile_derivative
+from periodic.mesh import same_q
 
 
 RY_TO_EV = physical_constants["Rydberg constant times hc in eV"][0]
@@ -100,7 +101,7 @@ def mode_linewidths(result, *, width_Ry=0.02, method="gauss", fermi_Ry=None, rec
         raise ValueError("Choose vertex='pulay' or vertex='fixed'")
 
     q = np.asarray(result["q"], float)
-    is_gamma = np.max(abs(q - np.rint(q))) < 1e-12
+    is_gamma = bool(same_q(q, np.zeros(3), tol=1e-12))
     nspin = int(result["nspin"])
     partner = np.asarray(result["k_plus_q"], int)
     wk = np.asarray(result["k_weights"], float)

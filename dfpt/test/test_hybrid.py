@@ -55,6 +55,50 @@ class HybridResponse(unittest.TestCase):
         with patch("dft.src.exchange.Fock.blocks", side_effect=AssertionError("native exchange")):
             np.testing.assert_allclose(fd.potential_change(u), expected, atol=1.e-11, rtol=0.)
 
+    def test_restart_displaced_hybrid(self):
+        # Interrupt the diagonal stencil after the positive sign. A new process
+        # needs both parts of the equilibrium potential to compute the negative sign.
+        g = self.g
+        q = np.zeros((1, 3))
+        reference = FiniteDisplacements(g, q, step=.003).derivative(0, 0, 0)
+        with TemporaryDirectory() as folder:
+            opts = dict(step=.003, cache_dir=folder)
+            fd = FiniteDisplacements(g, q, **opts)
+            solve = fd._potentials
+
+            def interrupt(u):
+                if u[0, 0, 0] < 0:
+                    raise RuntimeError("interrupted")
+                return solve(u)
+
+            with patch.object(fd, "_potentials", side_effect=interrupt), self.assertRaisesRegex(
+                    RuntimeError, "interrupted"):
+                fd.derivative(0, 0, 0)
+            self.assertEqual(fd.scf_count, 2)
+            resumed = FiniteDisplacements(g, q, **opts)
+            actual = resumed.derivative(0, 0, 0)
+            self.assertEqual((resumed.scf_count, resumed.cached_samples), (1, 1))
+            for a, b in zip(actual, reference):
+                np.testing.assert_allclose(a, b, atol=1.e-10, rtol=0)
+
+    @unittest.skipUnless(find_spec("spglib"), "needs space-group operations")
+    def test_displaced_scf_symmetry(self):
+        # Gamma phonons retain all three electronic k points before SCF reduction.
+        q = np.zeros((1, 3))
+        controls = dict(step=.003, scf_tol=1e-12)
+        full = FiniteDisplacements(self.g, q, **controls)
+        ref, first = full.derivative(0, 0, 0)
+        for mode in ("off", "all"):
+            g = self.g if mode == "off" else GroundState.from_scf(self.state, low_rank_exchange=mode)
+            fd = FiniteDisplacements(g, q, **controls, scf_symmetry=True)
+            d2, d1 = fd.derivative(0, 0, 0)
+            self.assertEqual(fd.scf_kpoints, [2, 2, 2])
+            # Moving one centre breaks the symmetry exchanging the two H sites.
+            expected = [(6, 12), (12, 12), (12, 12)] if mode == "off" else []
+            self.assertEqual(fd.scf_exchange_blocks, expected)
+            np.testing.assert_allclose(d2, ref, atol=1e-8, rtol=0)
+            np.testing.assert_allclose(d1, first, atol=1e-10, rtol=0)
+
     def test_replay_and_exchange_action(self):
         g = self.g
         self.assertLess(g.ks_error, 1e-9)

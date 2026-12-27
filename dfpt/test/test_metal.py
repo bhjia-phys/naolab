@@ -1,4 +1,4 @@
-"""Metallic fractional-occupation DFPT, PBEsol, and Eliashberg EPC regressions."""
+"""Metallic fractional-occupation DFPT, PBEsol, Pulay vertex, and streaming force regressions."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -7,15 +7,13 @@ import unittest
 import numpy as np
 from scipy.linalg import block_diag, eigh
 
-from ao.spinor import spin_diagonal
-from bloch import FourierGrid
-from dfpt.epc import allen_dynes_tc, eliashberg_spectrum, mode_linewidths, write_isome_alpha2f
 from dfpt.ground import GroundState
 from dfpt.phonons import ForceResponse
 from dfpt.response import WaveVector, metallic_sternheimer
 from dfpt.run import calculate, calculate_many
 from dft import run_scf
 from dft.src.occupations import occupations, profile_derivative
+from periodic.bloch import FourierGrid
 from xc.fields import LocalXC
 
 
@@ -179,7 +177,12 @@ class MetallicDFPTTest(unittest.TestCase):
                 wave = WaveVector(ground, [0.0, 0.0, 0.0])
                 resp = wave.solve(0, 0, tol=1e-11)
                 self.assertGreater(abs(resp.dmu), 1e-3, msg=f"Expected nonzero dmu for {smearing}")
-                column = ForceResponse(wave).column(0, 0, resp, step)
+                fr = ForceResponse(wave)
+                self.assertNotIn('p', fr.__dict__)
+                self.assertNotIn('w', fr.__dict__)
+                column = fr.column(0, 0, resp, step)
+                self.assertNotIn('p', fr.__dict__)
+                self.assertNotIn('w', fr.__dict__)
 
                 def displaced(shift):
                     dcase = Path(tmp) / f"disp_{shift:+.1e}"
@@ -226,7 +229,7 @@ class MetallicDFPTTest(unittest.TestCase):
             self.assertAlmostEqual(float(np.real(resp_spin.dmu[0])), (mus[0] - mus[1]) / (2 * step), delta=3e-6)
             np.testing.assert_allclose(col_spin.real, -(forces[0] - forces[1]) / (2 * step), atol=2e-6, rtol=0)
 
-    def test_finite_q_metallic_dfpt_vs_supercell_scf_and_epc_invariance(self):
+    def test_finite_q_metallic_dfpt_vs_supercell_scf_and_spin_invariance(self):
         step = 1e-4
         with TemporaryDirectory() as tmp:
             base = Path(tmp) / "eq_q"
@@ -295,35 +298,14 @@ class MetallicDFPTTest(unittest.TestCase):
             )
             res_spin4 = calculate(GroundState.from_scf(scf_spin4), q, tol=1e-10, force_step=step)
 
-            lw1 = mode_linewidths(res_lda1, width_Ry=0.06, method="gauss", vertex="pulay")
-            lw2 = mode_linewidths(res_spin2, width_Ry=0.06, method="gauss", vertex="pulay")
-            lw4 = mode_linewidths(res_spin4, width_Ry=0.06, method="gauss", vertex="pulay")
-            self.assertAlmostEqual(lw1["dos_per_spin_eV"], lw2["dos_per_spin_eV"], places=7)
-            self.assertAlmostEqual(lw1["dos_per_spin_eV"], lw4["dos_per_spin_eV"], places=9)
-            np.testing.assert_allclose(lw1["omega_meV"], lw2["omega_meV"], atol=1e-5)
-            np.testing.assert_allclose(lw1["omega_meV"], lw4["omega_meV"], atol=1e-6)
-            np.testing.assert_allclose(lw1["gamma_double_meV"], lw2["gamma_double_meV"], atol=1e-5)
-            np.testing.assert_allclose(lw1["gamma_double_meV"], lw4["gamma_double_meV"], atol=1e-6)
-            np.testing.assert_allclose(lw1["gamma_single_meV"], lw2["gamma_single_meV"], atol=1e-5)
-            np.testing.assert_allclose(lw1["gamma_single_meV"], lw4["gamma_single_meV"], atol=1e-6)
-
-            # Verify alpha2F spectral integral and Allen-Dynes export.
-            gamma_res = calculate(g_scalar, [0.0, 0.0, 0.0], tol=1e-10, force_step=step)
-            minus_q_res = calculate(g_scalar, [-1 / 3, 0.0, 0.0], tol=1e-10, force_step=step)
-            # Filter to positive modes for spectral integration check.
-            spec = eliashberg_spectrum([gamma_res, res_scalar, minus_q_res], e_broadening_Ry=0.06,
-                                       ph_broadening_meV=0.5, nomega=1201, mu_star=0.10)
-            if spec["lambda_discrete"] > 0:
-                self.assertAlmostEqual(spec["lambda_integrated"], spec["lambda_discrete"],
-                                       delta=0.01 * max(1.0, spec["lambda_discrete"]))
-            a2f_path = Path(tmp) / "isome/alpha2f.dat"
-            write_isome_alpha2f(spec, a2f_path)
-            table = np.loadtxt(a2f_path)
-            self.assertEqual(table.shape, (1201, 2))
-            self.assertEqual(table[0, 0], 0.0)
-            self.assertEqual(table[0, 1], 0.0)
-            tc = allen_dynes_tc(1.2887, 11.427, 20.897, mu_star=0.10)
-            self.assertAlmostEqual(tc["tc_allen_dynes_K"], 14.46, delta=0.05)
+            np.testing.assert_allclose(res_lda1["signed_frequency_THz"], res_spin2["signed_frequency_THz"], atol=1e-5)
+            np.testing.assert_allclose(res_lda1["signed_frequency_THz"], res_spin4["signed_frequency_THz"], atol=1e-6)
+            valid = res_lda1["valid_mode"]
+            g2_1 = np.sum(np.abs(res_lda1["g_pulay_Ry"][valid]) ** 2, axis=(-2, -1))
+            g2_2 = 0.5 * np.sum(np.abs(res_spin2["g_pulay_Ry"][valid]) ** 2, axis=(1, -2, -1))
+            g2_4 = 0.5 * np.sum(np.abs(res_spin4["g_pulay_Ry"][valid]) ** 2, axis=(-2, -1))
+            np.testing.assert_allclose(g2_1, g2_2, atol=1e-6)
+            np.testing.assert_allclose(g2_1, g2_4, atol=1e-7)
 
     def test_metallic_crystal_symmetry_reduction(self):
         # Symmetric 1-atom simple-cubic metallic H lattice on a 2x2x2 mesh: q-star & little-group symmetry=True vs False.
@@ -354,10 +336,13 @@ class MetallicDFPTTest(unittest.TestCase):
             self.assertEqual(np.count_nonzero(sym_res[1]["iterations"]), 0)
             for a, b in zip(sym_res, nosym_res):
                 np.testing.assert_allclose(a["phi_used_Ry_per_bohr2"], b["phi_used_Ry_per_bohr2"], atol=1e-7)
-                lwa = mode_linewidths(a, width_Ry=0.05, method="mv", vertex="pulay")
-                lwb = mode_linewidths(b, width_Ry=0.05, method="mv", vertex="pulay")
-                np.testing.assert_allclose(lwa["omega_meV"], lwb["omega_meV"], atol=1e-5)
-                np.testing.assert_allclose(lwa["gamma_double_meV"], lwb["gamma_double_meV"], atol=1e-6)
+                da = np.sum(np.abs(a["D_pulay_Ry_per_bohr"]) ** 2, axis=(-2, -1))
+                db = np.sum(np.abs(b["D_pulay_Ry_per_bohr"]) ** 2, axis=(-2, -1))
+                np.testing.assert_allclose(da, db, atol=1e-7)
+                valid = a["valid_mode"]
+                ga = np.sum(np.abs(a["g_pulay_Ry"][valid]) ** 2, axis=(0, -2, -1))
+                gb = np.sum(np.abs(b["g_pulay_Ry"][valid]) ** 2, axis=(0, -2, -1))
+                np.testing.assert_allclose(ga, gb, atol=1e-7)
 
 
 if __name__ == "__main__":

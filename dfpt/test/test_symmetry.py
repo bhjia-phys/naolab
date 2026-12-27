@@ -13,13 +13,15 @@ from dfpt.ground import GroundState
 from dfpt.phonons import ForceResponse, Supercell, force_repeat
 from dfpt.response import WaveVector
 from dfpt.run import calculate_many
+from dfpt.second_order import FiniteDisplacements, project_modes
 from dfpt.symmetry import cell_operations, displacement, image_q, stars
 from dft import run_scf
 
 
 @unittest.skipUnless(find_spec("spglib"), "needs space-group operations")
 class DisplacementStars(unittest.TestCase):
-    def test_hexagonal_mesh(self):
+    @staticmethod
+    def hexagonal_ground():
         # Li2O2 Wyckoff positions with one scalar orbital per atom.
         a, b, z = 1/3, 2/3, .15
         lattice = np.array([[1., 0., 0.], [-.5, np.sqrt(.75), 0.], [0., 0., 2.43]])
@@ -30,6 +32,11 @@ class DisplacementStars(unittest.TestCase):
                             mesh=(40, 40, 96), k=np.indices(period).reshape(3, -1).T/period,
                             weights=np.full(32, 1/32), p=np.tile(np.eye(8), (32, 1, 1)),
                             basis=SimpleNamespace(orbital_indices=lambda it: [(0, 0, 0, 0)]))
+        return g
+
+    def test_hexagonal_mesh(self):
+        g = self.hexagonal_ground()
+        period = np.array([4, 4, 2])
         qs = np.indices((2, 2, 1)).reshape(3, -1).T/2
         # Only the representative is evaluated in a force supercell. The
         # diagonal period of the last (reconstructed) point has volume four.
@@ -58,6 +65,54 @@ class DisplacementStars(unittest.TestCase):
             self.assertEqual(len(projected), 2048*len(cell.cells))
             again = sector.project(projected)
             self.assertLess(max(abs(again[k]-v).max() for k, v in projected.items()), 1e-12)
+
+    def test_two_displacement_directions(self):
+        # Keep the full space group, and mix all eight orbitals in a complex KS gauge.
+        g = self.hexagonal_ground()
+        q = np.indices((2, 2, 1)).reshape(3, -1).T/2
+        g.k, g.weights, g.p = q, np.full(4, .25), g.p[:4]
+        rng = np.random.default_rng(283)
+        g.c = np.linalg.qr(rng.normal(size=g.p.shape)+1j*rng.normal(size=g.p.shape))[0]
+        g.e, g.masses, g.symbols = np.zeros((4, 8)), np.ones(8), ['Li']*4+['O']*4
+        g.orbitals, g.upf, g.counts = [], [], [4]
+        g.alpha, g.functional, g.cutoff, g.rcut, g.channels = 0., "lda", 10., 3., []
+        q = q[[1, 3, 2, 0]]
+        full = FiniteDisplacements(g, q)
+        signed = FiniteDisplacements(g, q, symmetry=True)
+        reduced = FiniteDisplacements(g, q, symmetry_directions=True)
+        self.assertEqual([f.planned_scf_count for f in (full, signed, reduced)], [4753, 748, 306])
+
+        # A site field quadratic in bond extensions. The neighbor list and the
+        # reference potential use no space-group operations or directional maps.
+        cells = np.indices((3, 3, 3)).reshape(3, -1).T-1
+        xyz = full.sc.sites
+        d = xyz[:, None, None] - xyz[None, :, None] - cells @ full.sc.lattice
+        src, dst, shift = np.where(np.linalg.norm(d, axis=-1) < 1.25)
+        vectors = d[src, dst, shift]
+
+        def potential(u):
+            u = u.reshape(-1, 3)
+            x = np.einsum("ij,ij->i", vectors, u[src]-u[dst])
+            site = np.bincount(src, weights=x+x*x).reshape(4, 8)
+            v = full.phase.conj() @ site
+            return g.c[full.partner].conj().swapaxes(-1, -2) @ (v[:, None, :, None]*g.c)
+
+        with patch.object(full, "potential_change", potential):
+            d2, d1 = full.cartesian()
+        with patch.object(reduced, "potential_change", side_effect=potential) as apply:
+            result, first = reduced.cartesian()
+            self.assertEqual(apply.call_count, 305)
+        np.testing.assert_allclose(result, d2, atol=2e-11, rtol=0)
+        np.testing.assert_allclose(first, d1, atol=2e-11, rtol=0)
+
+        # Project in a non-invariant band window. Restore both KS ends before
+        # applying this projection, even when only the projected answer is kept.
+        e = np.linalg.qr(rng.normal(size=(4, 24, 24)) + 1j*rng.normal(size=(4, 24, 24)))[0]
+        w2 = np.ones((4, 24))
+        with patch.object(reduced, "potential_change", potential):
+            actual = reduced.projected_modes(lambda t, block: block[:, 0, 1], (4,), w2, e, w2 > 0)
+        ref = project_modes(d2[..., 0, 1], g.masses, w2, e, w2 > 0)
+        np.testing.assert_allclose(actual, ref, atol=1e-14, rtol=0)
 
     def test_diagonal_cell_can_exclude_a_little_group_element(self):
         # W maps q to q+G but moves the third lattice vector outside diag(2,2,1).

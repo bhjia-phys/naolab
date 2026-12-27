@@ -5,6 +5,13 @@ find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)
 find_package(MPI REQUIRED COMPONENTS CXX)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+
+# Independent of the RI/MBPT modules. Semilocal SCF can import this without MPI.
+pybind11_add_module(_naolab_grid NO_EXTRAS symmetry/grid.cpp)
+target_compile_features(_naolab_grid PRIVATE cxx_std_17)
+target_link_libraries(_naolab_grid PRIVATE OpenMP::OpenMP_CXX)
+install(TARGETS _naolab_grid LIBRARY DESTINATION . COMPONENT grid)
+
 find_package(BLAS REQUIRED)
 find_package(LAPACK REQUIRED) # RI::Cell_Nearest uses the symmetric eigensolver.
 find_path(LIBRI_INCLUDE_DIR RI/physics/Exx.h HINTS "${LibRI_ROOT}/include" "$ENV{LIBRI_DIR}/include" REQUIRED)

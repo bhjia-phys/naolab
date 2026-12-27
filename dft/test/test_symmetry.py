@@ -8,16 +8,17 @@ import numpy as np
 
 from abacus_io import load_orbitals
 from abacus_io.scf import SCFBands
-from ao.harmonics import rotation
-from ao.ri import atom_rows, density_blocks, product_mesh
+from pyabacus.ModuleBase import real_rotation
+from linalg.parallel import get_comm
+from periodic.domain import GridDomain
+from periodic.mesh import product_mesh
+from ri.integrals import atom_rows, density_blocks
 from dft import run_scf
 from dft.src.density import pauli_components
 from dft.src.exchange_stars import ExchangeStars
 from dft.src.inputs import System
 from dft.src.symmetry import Symmetry
 from dft.test.verify_scf import ROOT, prepare
-from lr.domain import GridDomain
-from lr.parallel import get_comm
 
 
 def occupied(state):
@@ -43,13 +44,45 @@ class RotationTest(unittest.TestCase):
     def test_improper(self):
         q, _ = np.linalg.qr(np.random.default_rng(12).normal(size=(3, 3)))
         for l in range(5):
-            d = rotation(l, -q)
+            d = real_rotation(l, -q)
             np.testing.assert_allclose(d.T @ d, np.eye(2*l+1), atol=1.e-14)
-            np.testing.assert_allclose(d, (-1)**l*rotation(l, q), atol=1.e-14)
+            np.testing.assert_allclose(d, (-1)**l*real_rotation(l, q), atol=1.e-14)
 
 
 @unittest.skipUnless(find_spec("spglib"), "requires spglib")
 class MeshTest(unittest.TestCase):
+    def test_local_matrix_rows(self):
+        g = System(ROOT/"dft/examples/si")
+        basis = load_orbitals(g.orbitals)
+        rng = np.random.default_rng(45)
+        for real in (False, True):
+            if real:
+                g.k = np.array(list(np.ndindex(2, 2, 2)))/2
+            sym = Symmetry(g, basis, GridDomain(g.mesh), 1)
+            self.assertEqual(sym.real_mesh, real)
+            offsets = np.cumsum([0]+[len(o) for o in sym.ops[0].rotations])
+            shape = (1, len(sym.reps), offsets[-1], offsets[-1])
+            x = rng.normal(size=shape)+1j*rng.normal(size=shape)
+            expected = np.zeros((1, len(g.k), *shape[-2:]), complex)
+            counts = np.zeros(len(g.k), int)
+            for op in sym.ops:
+                for i, j in enumerate(op.targets[sym.reps]):
+                    expected[:, j] += op.transform(x[:, i], g.k[j], matrix=True)
+                    counts[j] += 1
+            expected /= counts[None, :, None, None]
+            np.testing.assert_allclose(sym.matrices(x), expected, atol=1.e-13)
+            n, shift = product_mesh(g.k, g.weights)
+            for atoms in (range(1), range(1, 2), range(2, 2)):
+                rows = slice(offsets[atoms.start], offsets[atoms.stop])
+                actual = sym.matrices(x, rows=rows)
+                np.testing.assert_allclose(actual, expected[:, :, rows], atol=1.e-13)
+                args = g.k, n*(1+shift), offsets, atoms
+                full = dict(density_blocks(expected[0], *args))
+                local = dict(density_blocks(actual[0], *args))
+                self.assertEqual(local.keys(), full.keys())
+                for key in full:
+                    np.testing.assert_allclose(local[key], full[key], atol=1.e-13)
+
     def test_si(self):
         state = compare(ROOT/"dft/examples/si")
         np.testing.assert_array_equal(state["irreducible_weights"], [.25, .75])
@@ -67,6 +100,19 @@ class MeshTest(unittest.TestCase):
         g.k[1] = g.k[0]+1
         with self.assertRaisesRegex(ValueError, "duplicate"):
             Symmetry(g, basis, domain, 1)
+
+    def test_fft_filter_precedes_k_reduction(self):
+        # Diamond has fractional translations and rotations mixing lattice axes.
+        g = System(ROOT/"dft/examples/si")
+        basis = load_orbitals(g.orbitals)
+        for mesh, nspatial, nk in (((32, 32, 32), 12, 2), ((31, 31, 31), 6, 2),
+                                   ((32, 32, 36), 4, 3), ((31, 33, 35), 1, 4)):
+            g.mesh = mesh
+            sym = Symmetry(g, basis, GridDomain(mesh), 1)
+            self.assertEqual((len(sym.spatial), len(sym.reps)), (nspatial, nk))
+            for op in sym.ops:
+                self.assertFalse(np.any((np.array(mesh)[:, None]*op.w) % mesh))
+                np.testing.assert_allclose(mesh*op.t, np.rint(mesh*op.t), atol=1.e-7, rtol=0.)
 
     def test_spin(self):
         with TemporaryDirectory() as tmp:

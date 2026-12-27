@@ -7,6 +7,8 @@
 .venv/bin/python -m unittest dft.test.test_symmetry
 ```
 
+`run_scf` 的 `symmetry_tol` 指定空间群搜索的长度容差，默认 $10^{-6}$ Bohr。二阶有限位移在每次超胞 SCF 中将该容差限制在位移幅度的百分之一以内，避免把微小畸变当成平衡结构。
+
 [Symmetry](src/symmetry.py) 保留置换整个加权 $k$ 网格且精确置换 FFT 网格的操作。偏移、非等权重、各向异性的网格或不相容的分数平移可能降低有效对称性。使用列向量约定，$W$ 为分数坐标旋转，$Q=A^T W A^{-T}$，晶格矩阵 $A$ 每行一个基矢。$a=1$ 表示反幺正操作。
 
 $$
@@ -14,18 +16,60 @@ W\tau_i+t=\tau_{p_i}+n_i,\qquad
 k'=(-1)^a W^{-T} k \pmod{\mathbb Z^3}.
 $$
 
-[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代用全部操作投影[密度](src/density.py)，包括原子分数平移。MPI 用 `Alltoallv` 在各自的实空间分片间交换格点。最后以极矢量规则平均原子力。
+[SCF](src/scf.py) 只在代表点构造单粒子矩阵和对角化。用星内权重和算占据、带能和代表点加权密度。普通 AO 路径每次迭代把[密度](src/density.py)投影到相容群的不变空间，最后以极矢量规则平均原子力。
 
-[实球谐旋转](../ao/harmonics.py) $O_i(Q)$ 包含所有径向通道。在胞相位约定下，跨胞相位取目标波矢
+[原子旋转矩阵](../symbasis/group.py) $O_i(Q)$ 是各径向通道的实球谐旋转矩阵按轨道顺序排列的直和。在胞相位约定下，跨胞相位取目标波矢
 
 $$
 U_{p_i,i}(g,k')=e^{-2\pi i k'\cdot n_i}O_i(Q),\quad
 C(k')=U C(k)^{*a},\quad P(k')=U P(k)^{*a} U^\dagger.
 $$
 
-$*a$ 表示只在 $a=1$ 时取复共轭。[EXX](src/exchange.py) 先对代表点未乘权重的 $P$ 做小群平均，每个其余点用一个陪集代表恢复，再按原始全网格傅里叶变换。波函数用单个操作恢复，保留代表点本征矢的规范。简并子空间可与全网格独立求解相差幺正旋转，验证时比较 $C f C^\dagger$。
+$*a$ 表示只在 $a=1$ 时取复共轭。[EXX](src/exchange.py) 在代表点使用未乘权重的 $P$。完整复矩阵可先做小群平均，再选一个陪集代表恢复星内每个点。波函数用单个操作恢复，保留代表点本征矢的规范。简并子空间可与全网格独立求解相差幺正旋转，验证时比较 $C f C^\dagger$。
+
+原生 RI 在每个进程只使用本地原子对应的 AO 行 $L$。对目标 $k$，令 $r$ 是星代表，$S_{rk}$ 包含所有把 $r$ 映到 $k$ 的操作，含适用的反幺正操作。将小群平均与星内恢复合并，可直接得到
+
+$$
+P(k)[L,:]=\frac{1}{|S_{rk}|}\sum_{g\in S_{rk}}
+U_g(k)[L,:]\,P(r)^{*a_g}\,U_g(k)^\dagger.
+$$
+
+共线磁性体系还要按操作交换通道。原生交换矩阵与交换力共用这项变换。若每个 $k$ 都满足 $2k\in\mathbb Z^3$，标量和共线操作 $g$ 与 $g\mathcal T$ 的目标相同，在同一通道映射下合并成对 $\operatorname{Re}P$ 的一次实旋转。目标点的 Bloch 相位为 $\pm1$，预先并入稀疏矩阵。恒等操作直接取行，并从稀疏旋转中去除不同径向通道间的精确零。单进程也能省去这些计算，此时 $L$ 覆盖全部轨道。
 
 返回值的波矢、权重、轨道、占据、能量和可选的 XC 对角元沿用输入顺序。`irreducible_indices` 给出代表点在全网格的下标，`k_to_irreducible` 把每个原始点映射到代表点列表中的位置，`irreducible_weights` 为各星的总权重。索引从零开始。
+
+## 实空间格点与分数平移
+
+设 $D=\operatorname{diag}(N_x,N_y,N_z)$，格点 $i$ 的分数坐标为 $D^{-1}i$。操作 $g=(W,t)$ 在三维周期网格上给出精确置换的条件为
+
+$$
+i'=DWD^{-1}i+Dt\pmod{D\mathbb Z^3},\qquad
+DWD^{-1}\in\mathbb Z^{3\times3},\quad Dt\in\mathbb Z^3.
+$$
+
+[mesh_action](../symbasis/group.py) 逐项检查 $N_iW_{ij}$ 能否被 $N_j$ 整除，并要求 $Dt$ 到最近整数的最大偏差不超过 $10^{-7}$ 个格距。例如，交换 $x,y$ 需要 $N_x=N_y$，沿 $z$ 的半胞平移需要 $N_z$ 为偶数。[mesh_operations](../symbasis/group.py) 在划分 $k$ 星前跳过不相容的整个操作，无需改变网格或插值。原子、加权 $k$ 点和实空间格点共用筛选结果。绕过筛选直接传入不相容操作时，[格点映射](../symbasis/grid.py)会报错。
+
+在 [ABACUS 的 LiRh 算例](https://github.com/deepmodeling/abacus-develop/tree/ea41df92d92cc0d2ddf1d4b2903a8e80ec6b0a4d/tests/integrate/110_PW_SY_symmetry_LiRh)中，斜原胞的镜面操作 $x'=-x+z$ 给出 $i'_x=-i_x+(N_x/N_z)i_z$。即使 $t=0$，在 $15\times25\times27$ 网格上，$i_z=1$ 仍会引入 $5/9$ 个格距的偏移。改用 $27^3$ 后，此操作精确落回格点。这个例子也说明判断相容性需要用当前晶格基下的旋转矩阵。
+
+标量电荷以及不交换自旋通道的共线密度在同一格点轨道 $\mathcal O_i$ 内取均值。由轨道与稳定子的关系，每个不同的像在群求和中出现相同次数。
+
+$$
+(\mathcal P\rho)_i=\frac{1}{|G|}\sum_{g\in G}\rho_{g^{-1}i}
+=\frac{1}{|\mathcal O_i|}\sum_{j\in\mathcal O_i}\rho_j .
+$$
+
+[ChargeOrbits](../symbasis/charge.py) 首次投影时按轨道分组并缓存。若 $xy$ 平面与 $z$ 轴互不混合，展平后的目标下标为 $N_z\pi_{xy}(i_x,i_y)+\pi_z(i_z)$。建表时可以分开计算两个置换，密度本身仍是一般的三维函数。沿坐标轴的纯平移可先按子周期取模。混合三个方向的旋转直接分块计算三维索引。
+
+[OpenMP](../pybind11/symmetry/grid.cpp) 在线程间分配互不重叠的轨道。MPI 沿 $x$ 分片，对跨进程的轨道，各进程将一个局部和发给持有最小全局下标的进程，再收回均值。所有轨道都在本地时，建表后的投影无需 MPI 通信。旋量和需要交换通道的共线密度沿用逐操作的格点置换与自旋变换。
+
+在同一张相容网格上，取 $\tilde\rho_h=\sum_i\rho_i e^{-2\pi i h^T D^{-1}i}$，实空间置换在倒空间等价于
+
+$$
+\widetilde{(g\rho)}_h=e^{-2\pi i h^T t}\,
+\tilde\rho_{W^Th\bmod D\mathbb Z^3}.
+$$
+
+该等价关系也适用于螺旋轴和滑移面。[数值对照](../symbasis/test/test_grid.py)使用全部离散傅里叶分量。若倒空间另有平面波截断，应在两端保留相同且对旋转封闭的频率集合再比较。对于不相容的网格，强行取整可能破坏群乘法，重复投影也可能改变密度。需要保留更多操作时，可选择相容的 FFT 网格。
 
 ## 磁群与 SOC
 
@@ -72,7 +116,7 @@ $$
 
 - [LibRI](../pybind11/libri/exchange.cpp) 在 `cal_Hs` 期间用 `set_symmetry`，调用结束恢复原过滤条件。
 - [LibGDLA](../pybind11/libgdla/gdla.cpp) 用同一个 `PeriodicEXX` 完成全量和约化交换。两者均调用 `apply(P, 0.)`，通过 `PeriodicCWCG` 收缩 $C_a V_{a_0 b_0} C_b P_{a_i b_j}$，$i,j\in\{1,2\}$。约化时由 `set_symmetry` 指定输出块。交换负号、单位和自旋因子保持一致。
-- 约化只作用于交换矩阵。固定密度矩阵下的交换力和应力复用同一份 $C,V$，计算完整收缩。当前 SCF 仍在每个进程恢复全网格 $P(k)$，输出也会汇集所有能带和轨道。这里节省的是对角化与交换收缩工作量。
+- 约化只作用于交换矩阵。固定密度矩阵下的交换力和应力复用同一份 $C,V$，计算完整收缩。低秩分解、旋量 Pauli 分量和对外返回的势需要完整矩阵，原生 RI 的标量和共线输入只需本地原子行。
 
 ### 验证与计时
 
@@ -137,7 +181,7 @@ p_{r\sigma}=\sqrt{\frac{\omega_r}{d_\sigma}}
 \qquad M=\sum_{r\sigma}m_{r\sigma}^2 .
 $$
 
-[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
+[不变密度映射](../symbasis/invariant.py)把 $p$ 中每个重数块复制给各伙伴，按 $\sqrt{w_k/(\omega_r d_\sigma)}$ 缩放，并将行列 $(a,i)$ 放到带对 $(i,a)$。因此可直接复用[有限 Q 响应](../lr-mbpt/FINITE_Q_TDA.md)的格点与 RI 收缩。格点表 $T$ 在代表点上作用，$E$ 把场恢复到原 FFT 网格。格点势的伴随回投包含体积元 $\Delta V$。交换矩阵 $K$ 已含负号、混合系数、闭壳层因子及 Hartree 到 Ry 的换算。
 
 $$
 \begin{aligned}

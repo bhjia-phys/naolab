@@ -6,13 +6,15 @@
 
 [`GroundState.from_scf(state)`](src/ground.py) 直接接收 [DFT 自洽结果](../dft/README.md#内存接口)，再调用 `calculate(ground, q)` 或 `WaveVector(ground, q).solve(atom, axis)`。支持绝缘体（`smearing_method fixed`）以及金属分数占据展宽（`gauss`、`fd`、`mp`、`mp2`、`mv`），需提供完整有限 NAO 基组的全部能带（`nbands = nao`，旋量时为 `2 * nao`）。
 
-内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA、PBE 与 PBEsol（闭壳层绝缘体另支持 PBE0）。金属态的一阶密度矩阵 $\delta P$ 与能量加权密度矩阵 $\delta W$ 由广义本征问题的 Loewner Fréchet 导数直接给出（含等能极点处的占据导数 $f'(\varepsilon)$ 极限）；在 $\mathbf{q}=\mathbf{0}$ 处联立求解保持总电子数守恒的化学势平移 $\delta\mu$（无磁矩约束的共线金属同时保留自旋通道间的电荷转移 $\delta N_{e\sigma}$）。除固定平衡轨道顶角 `D_Ry_per_bohr` / `g_Ry` 外，输出同时给出含单侧重叠导数的完整 NAO Pulay 电声顶角 `D_pulay_Ry_per_bohr` / `g_pulay_Ry` 及化学势导数 `dmu_Ry_per_bohr` / `dmu_mode_Ry`。[`dfpt.epc`](src/epc.py)（命令行 `python -m dfpt.epc`）进一步从一组 $q$ 点的响应结果计算 Allen 双 $\delta$ 与有限温单 $\delta$ 声子线宽、Eliashberg 谱 $\alpha^2F(\omega)$、$\lambda$、$\omega_{\log}$、$\omega_{\mathrm{rms}}$、Allen–Dynes $T_c$ 并写出 `IsoME.jl` 可直接读取的 `alpha2f.dat`。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
+内存入口和 naolab SCF 的 NPZ 文件支持标量、共线和非磁旋量的 LDA、PBE 与 PBEsol（闭壳层绝缘体另支持 PBE0）。金属态的一阶密度矩阵 $\delta P$ 与能量加权密度矩阵 $\delta W$ 由广义本征问题的 Loewner Fréchet 导数直接给出（含等能极点处的占据导数 $f'(\varepsilon)$ 极限）；在 $\mathbf{q}=\mathbf{0}$ 处联立求解保持总电子数守恒的化学势平移 $\delta\mu$（无磁矩约束的共线金属同时保留自旋通道间的电荷转移 $\delta N_{e\sigma}$）。除固定平衡轨道顶角 `D_Ry_per_bohr` / `g_Ry` 外，输出同时给出含单侧移动轨道与重叠导数的完整 NAO Pulay 电声顶角 `D_pulay_Ry_per_bohr` / `g_pulay_Ry` 及化学势导数 `dmu_Ry_per_bohr` / `dmu_mode_Ry`。[`dfpt.epc`](src/epc.py)（命令行 `python -m dfpt.epc`）进一步从一组 $q$ 点的响应结果计算 Allen 双 $\delta$ 与有限温单 $\delta$ 声子线宽、Eliashberg 谱 $\alpha^2F(\omega)$、$\lambda$、$\omega_{\log}$、$\omega_{\mathrm{rms}}$、Allen–Dynes $T_c$ 并写出 `IsoME.jl` 可直接读取的 `alpha2f.dat`。超胞力响应分阶段流式收缩位移后的超胞电荷密度矩阵与能量加权密度矩阵，避免在大超胞上同时常驻多份完整超胞 AO 矩阵。共线时每个自旋通道独立投影 Sternheimer 方程，两组 $\delta P$ 联立求解，通过总电荷的 Hartree 响应和纵向 XC 核耦合。若 UPF 含 NLCC，屏蔽势的已知项包含芯电荷位移，力中也包含刚性芯对 XC 能的导数。共线时 `D_Ry_per_bohr` 形状为 `(atom,3,spin,k,m,n)`，`g_Ry` 为 `(mode,spin,k,m,n)`，标量和旋量情形均省略自旋轴。动力学矩阵由所有自旋分量的力共同决定。
 
 基态重建、`WaveVector` 和二阶有限位移的局域势投影共用 [原胞格点积分](../ao/README.md#有限动量的原胞积分)。$k$ 求和在格点收缩前完成，反向投影在积分后恢复各个 $k+q,k$ 块。完整 Bloch AO 数组仅在[测试](../ao/test/sampled.py)中采样。局域格点积分不展开超胞，交换、力常数差分和二阶位移 SCF 仍沿用各自的周期。
 
 每个代表 $q$ 首次求解时按格点块生成梯度，一次遍历得到所有原子和方向的基组移动密度。对厄米基态密度矩阵，交换两端并把 $k+q$ 重标为 $k$ 后，两个导数项合为实空间密度矩阵实部的两倍，乘上移动原子像的 $q$ 相位。`cal_gint_dvlocal` 给出固定基态势下的 ket 空间导数，取负并折叠到各 $k$ 后供所有 $q$ 复用。实数 GMRES 的格点收缩只算实部，最终残差仍用复数密度和局域势投影检查。
 
 ## 晶体对称性与多个波矢
+
+在 MPI 下，`calculate_many` 和 `calculate` 默认由 `MPI.COMM_WORLD` 集体调用。每批每个进程至多求解一个独立的 $q$ 星，负责恢复该星的全部成员。所有进程按相同顺序消费结果，命令行只由进程 0 写文件。若要在单个进程上独立调用，传入 `comm=MPI.COMM_SELF`。基态仍在各进程上重建，单个 $q$ 星内部的线性响应使用本地计算和 OpenMP。使用 MPI 时宜让进程数不超过独立 $q$ 星数。
 
 `calculate(ground, q, symmetry=True)` 在单个点使用小群约化。`calculate_many` 先把请求的点按 $q$ 星分组，再按输入顺序逐点返回完整结果。空间群约化需要 spglib 和 `nspin=1`，默认关闭。`--complex-gmres` 可独立关闭实数求解。以下命令将每个点写入 `out/q0.npz`、`out/q1.npz` 等文件。
 
@@ -65,9 +67,9 @@ for d in calculate_many(ground, points, symmetry=True):
 
 ## 闭壳层 PBE0 和固定比例 DDH
 
-全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
+全局 DDH 用 `dft_functional pbe0` 和 `exx_fock_alpha` 指定。原胞、位移、响应和[有限动量 LR](../lr-mbpt/FINITE_Q_TDA.md)沿用同一个 $\alpha$。支持 `nspin 1`、Γ 中心完整等权直积电子网格。需要 [ModuleRI 和 pylri](../pybind11/README.md)。没有介电常数迭代、$\partial\alpha/\partial u$ 或屏蔽型 HSE 响应。
 
-`GroundState.from_scf(state, low_rank_exchange="force")`、`GroundState(case, low_rank_exchange="force")` 或命令行 `--low-rank-exchange force` 对相容超胞中的正负位移求力使用[带符号的密度因子](../ao/README.md#低秩-ri-交换)，保留 $P\pm h\delta P$ 的负特征值。默认 `off` 保持原有算法。
+`GroundState.from_scf(state, low_rank_exchange="force")`、`GroundState(case, low_rank_exchange="force")` 或命令行 `--low-rank-exchange force` 对相容超胞中的正负位移求力使用[带符号的密度因子](../ri/README.md#低秩-ri-交换)，保留 $P\pm h\delta P$ 的负特征值。默认 `off` 保持原有算法。
 
 `all` 还对基态回放、固定密度显式导数和诱导交换使用低秩矩阵作用。显式项分别求导两端三中心顶点和中间的库仑矩阵。GMRES 的试探密度允许非厄米，采用有向分解。诱导交换直接收缩原胞的 $(k+q,k)$ 密度块，复用相容超胞中第一个原胞的 RI 积分。显式导数和位移求力仍使用相容超胞。原生 LibRI 的实空间独立块筛选只在使用原生收缩时生效。若同时指定 SA 投影交换，表示内迭代沿用所选的投影算符，显式项和完整残差用低秩路径。大超胞建议先比较 `force`，因为 `all` 需要保存超胞的半变换和 $V(q)$。
 
@@ -162,7 +164,7 @@ NPZ 采用零基索引，位移相位为 $e^{2\pi i\mathbf q\cdot\mathbf R}$，$
 
 ## 二阶电子–声子矩阵元
 
-`dfpt.second_order.calculate` 和命令行入口输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。
+`dfpt.second_order.calculate` 和命令行的 `--output` 输出完整的笛卡尔与声子模电子矩阵元，按动量对分块变换，同时保留两份结果。只计算自陷激子时，可将 `FiniteDisplacements` 对象直接传给 [`ste.from_dfpt`](../ste/README.md#二阶激子声子耦合)，在每组位移计算后立即投影，省去这两份电子张量。两条路径都可以[按位移组断点续算](#按位移组断点续算)。
 
 [有限位移模块](src/second_order.py)采用 [Dai 与 Giustino，Phys. Rev. B 114, 245106 (2026)](https://doi.org/10.1103/q5sl-wtlp) 的[式 (6)–(9)](https://arxiv.org/pdf/2609.17433#page=3)，可对照作者的 [EPW fdeph](https://gitlab.com/epw/q-e/-/blob/c31d6972761258597f1962484d7fdd57ca713d93/EPW/fdeph/src/fdeph.f90#L765-795)。在超胞内移动原子并重新做自洽，用平衡原胞的 KS 波函数投影局域势之差和移动 KB 投影子之差。电子基保持固定，因而无需匹配不同位移下的能带规范。位移相同的二阶导数用三点差分，混合导数用四个正负组合，包含跨原子和跨晶胞的项。
 
@@ -180,15 +182,76 @@ $$
 
 质量和角频率取原子单位。`D2_Ry_per_bohr2[q,p,I,J,k,m,n]` 是未乘 $1/2$ 的 Hessian，`g2_Ry[q,p,nu,mu,k,m,n]` **已含 $1/2$**，任一模式被排除时置零。共线自旋在 $k$ 前另有自旋轴。`k_plus_q_qp[q,p,k]` 给出末态索引。`D_fd_Ry_per_bohr[q,I,k,m,n]` 来自同一批单坐标位移，供对照一阶 DFPT。内存接口 `dfpt.second_order.calculate(ground, responses, step=...)` 的 `responses` 依次提供各 $q$ 的 `dfpt.run.calculate` 结果，输出沿用此顺序。
 
+### 有限位移的对称性
+
+`FiniteDisplacements` 和 `calculate` 接受 `symmetry=True`，命令行使用 `--symmetry`。默认关闭。启用时要求标量闭壳层及 `spglib`，检查平衡密度、加权电子网格、FFT 网格和整个声子超胞的相容性。`fd.planned_scf_count` 给出从头计算完整 Hessian 需要的 SCF 次数，含一次零位移。`fd.scf_count` 统计实际执行次数。
+
+[位移计划](src/displacements.py)对整个有符号构型应用同一操作，同时处理两个求导指标的交换。此选项只用映到带符号笛卡尔轴的方向，保留原来的三点和四点差分。每个代表构型的局域势、KB 和 Fock 势差统一投影到平衡 KS 轨道。设 $t=q+p$，$B_g(k)$ 满足 $C(gk)B_g(k)=U_g(k)C(k)$。若旋转后要减去整胞平移 $L$ 使参考原子回到零胞，则势差矩阵按下式恢复
+
+$$
+M_{gu-L}(gt,gk)=e^{2\pi i (gt)\cdot L} B_g(k+t)M_u(t,k)B_g(k)^\dagger.
+$$
+
+这里 $gu-L$ 表示将整个旋转后的位移图样平移 $-L$。一次 SCF 覆盖所有 $t$，同一个操作置换电子和声子网格。还原按代表导数逐个进行，STE 可在每个像恢复后直接投影，无需所有位移构型的电子矩阵缓存。H₂ 的三点网格由 217 次 SCF 降至 42 次。
+
+可进一步选择 `symmetry_directions=True` 或 `--symmetry-directions`，自动包含上述构型约化。对每个周期原子对，用稳定子生成各个试探方向对的像。记 $O_g$ 为笛卡尔旋转，一个像对应方向矩阵的一行
+
+$$
+A_{(g,\alpha,\beta),ij}=(O_g)_{i\alpha}(O_g)_{j\beta}.
+$$
+
+交换两端时交换行中的两个方向，同一位点取对称部分。对每个代表原子对最多检查 $2^9-1$ 个非空子集，优先选取所需 SCF 次数少的满秩子集。还比较空间群等价但相对笛卡尔轴朝向不同的原子对。同一位点要求秩 6，另检查单坐标位移覆盖一阶导数的三个方向。其余原子对要求秩 9。对每个目标原子对，按 $A^+$ 的权重逐个累加已恢复能带规范的导数。所有操作都只置换笛卡尔轴并改变符号时走构型约化即可。
+
+混合方向的重建与逐分量差分在有限步长下有 $O(h^2)$ 的截断差异。建议对照两档步长，并收紧 SCF 和 RI 筛选阈值检查噪声。单独的 `fd.derivative(cell, i, j)` 始终求指定方向，只合并该方向的等价正负构型。
+
+### 每次超胞 SCF 内的约化
+
+独立开关 `scf_symmetry=True` 或 `--scf-symmetry` 让 [DFT](../dft/SYMMETRY.md) 从每个实际构型重新确定空间群、不可约 $k$ 点和原生 RI 交换块。仅支持标量闭壳层。SCF 返回完整网格上的势、重叠和 Fock 矩阵，用于原有的交叉重叠投影。选择 `low_rank_exchange="all"` 时，低秩路径在代表 $k$ 点生成矩阵，不经过原生交换块。
+
+三个选项默认都关闭。需要同时使用时可写
+
+```python
+fd = FiniteDisplacements(ground, q, symmetry_directions=True, scf_symmetry=True)
+print(fd.planned_scf_count)
+```
+
+`fd.scf_kpoints` 按执行顺序记录每个 SCF 的不可约 $k$ 点数。`fd.scf_exchange_blocks` 记录原生交换的 (实际块数, 全部块数)。没有启用相应约化时列表为空。`calculate` 和命令行输出中保留同名数组。内部约化不改变位移构型数，在仅有一个超胞 $k$ 点或剩余空间操作很少时，建议单独比较耗时。
+
+### 按位移组断点续算
+
+用 `--cache-dir` 保存平衡 KS 基中的电子响应。中断后重新运行同一命令即可。只提供缓存目录时，程序逐组计算，不分配完整的 $D^{(2)}$ 和 $g^{(2)}$。需要这两份电子张量时，在同一命令上加 `--output second.npz`。省略 `--cache-dir` 时仍按原流程计算，不读写缓存。
+
+```bash
+.venv/bin/python -m dfpt.second_order h2.npz q0.npz q1.npz q2.npz \
+    --step .003 --symmetry-directions --cache-dir fd-cache
+```
+
+在 Python 中可用同一目录预计算，也可直接调用 `cartesian()` 或将 `fd` 传给 STE。三种调用都自动补算缺失的位移。
+
+```python
+from dfpt.second_order import FiniteDisplacements
+
+fd = FiniteDisplacements(ground, q, step=.003, symmetry_directions=True, cache_dir="fd-cache")
+fd.populate_cache()
+print(fd.cache.path, fd.scf_count, fd.cached_samples)
+```
+
+- [缓存](src/displacement_cache.py)按代表位移组 $(R,I,J)$ 分文件。开启对称性时只保存位移计划选出的独立组。每完成一个独立的正负号构型，先恢复该构型在组内的等价像，再写入临时文件，写完后一次性替换该组的 NPZ 文件。记录包含已完成的符号数、二阶差分的未归一化带符号和，单坐标组还包含一阶和。下次从组内下一个构型继续。未收敛的 SCF 从头重算，可用 `--scf-nmax` 增加迭代上限。
+- 每个和的形状为 $[t,k,m,n]$，其中 $t=q+p$，共线自旋另有通道轴。平衡态局域势和可选的交换势单独保存在 `equilibrium.npz`。单个组损坏时发出警告并重算该组。MPI 由 0 号进程读写，再将命中结果广播给全部进程。
+- 基态结构、电子网格、KS 系数及能量、赝势与基组文件内容、位移步长、SCF 精度和对称操作等决定缓存子目录。同一组 $q$ 点可以重排，也可以换成等价倒格矢表示（如分量 $+1/2$ 和 $-1/2$）。更换声子模或激子基、调整 MPI 进程数仍可复用。改变 KS 规范会另建缓存。升级底层数值库后若要强制重算，可指定新目录。
+- `scf_count`、`scf_kpoints` 和 `scf_exchange_blocks` 只统计实际执行的 SCF。`cached_samples` 累计复用的独立非零位移数，平衡态单独处理。完整命中时 `scf_count` 为零。缓存恢复后重新做组间对称变换及所需投影。
+
+### 杂化泛函和数值验收
+
 对闭壳层 PBE0，位移 SCF 继承原胞的交换比例、辅助基、径向网格和 RI 筛选设置。用移动 AO 的重叠 $S(u,u)$ 和交叉重叠 $S(u,0)$ 得到 $T=S(u,u)^{-1}S(u,0)$。在各超胞 $k$ 点对 $T^\dagger F(u)T-F(0)$ 解折叠，并乘回 $N$，这一项与局域势及 KB 的变化一起求差分。$F(u)$ 含交换比例。只有实际移动的 AO 列需要计算交叉重叠。此处的投影与一阶 DFPT 中扣除外侧轨道导数的约定一致。
 
 [杂化泛函回归](test/test_hybrid.py)使用四个电子 $k$ 点和两个声子 $q$ 点，检查相位、剩余超胞 $k$ 权重、二阶共轭关系和一阶导数。H₂ 上的 $\Gamma$ 点完整二阶差分另用 73 次 SCF 验证，采用上面的半格平移、$5\times10^{-4}$ Bohr 步长及 $10^{-13}$ SCF 阈值。与最大位移 $3.5\times10^{-4}$ Bohr 的独立集体位移相比，方向二阶导数最大差为 $4.27\times10^{-6}$ Ry/Bohr²。该小基组构型有虚频，仅用于方法验证。
 
-下面用仓库的 [H₂ 全带输入](../lr/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
+下面用仓库的 [H₂ 全带输入](../lr-mbpt/examples/bse_h2) 同时验证全部九个 $(q,p)$ 块。`--step` 的单位为 Bohr，默认值对应论文的 0.02 Å。实际计算要同时收敛 SCF 阈值、位移步长和超胞大小。
 
 ```bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-.venv/bin/python -m dft lr/examples/bse_h2 --output h2.npz
+.venv/bin/python -m dft lr-mbpt/examples/bse_h2 --output h2.npz
 .venv/bin/python -m dfpt.run h2.npz --q 0 0 0 --output q0.npz
 .venv/bin/python -m dfpt.run h2.npz --q 1/3 0 0 --output q1.npz
 .venv/bin/python -m dfpt.run h2.npz --q 2/3 0 0 --output q2.npz
@@ -204,7 +267,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 标量局域势力 `Gint_fvl` 接受调用方的密度矩阵 $P$，依次计算 $V\phi\,\Delta v$、$(V\phi\,\Delta v)P$，再与 $\nabla\phi$ 点乘并累加到各原子的三个力分量。密度矩阵的数值可以更换，但这一步已经消去了两个 AO 指标。需要一阶 Hamiltonian 的 AO 移动项时，`Gint_dvlocal(full_triangle=true)` 保留两个 AO 指标，对三个方向分别给出 $\langle\phi_{i0}|V|\nabla_\alpha\phi_{j\mathbf R}\rangle$。轨道中心移动导数有 $\partial_{\tau_\alpha}\phi=-\nabla_\alpha\phi$。原子位移引起的势自身变化 $\langle\phi_{i0}|\delta V|\phi_{j\mathbf R}\rangle$ 是另一项。
 
-可以在同一个 `grid` 上调用 `J = grid.cal_gint_dvlocal(V)` 和 `F = grid.cal_gint_fvl(V, P)`。`J` 的三行各自沿用 `block_layout`，`F` 的行按输入原子排序。两个自旋通道时给 `V` 和 `P` 各增加长度为 2 的首轴，返回两通道之和。一般有向 $P$ 给出两倍 ket 侧收缩，对称 $P$ 给出完整的固定势 AO 力。[格点算例](../grid_integrals.py)在同一体系逐原子对照这两种收缩。CUDA 积分器的 `fvl` 在设备上执行，`dvlocal` 使用原生 CPU 内核。[力收缩](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_fvl.cpp#L65-L79) · [单侧 AO 梯度积分](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_dvlocal.cpp#L46-L54) · [按移动原子组装](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_lcao/module_operator_lcao/veff_dh.cpp#L70-L87)
+可以在同一个 `grid` 上调用 `J = grid.cal_gint_dvlocal(V)` 和 `F = grid.cal_gint_fvl(V, P)`。`J` 的三行各自沿用 `block_layout`，`F` 的行按输入原子排序。两个自旋通道时给 `V` 和 `P` 各增加长度为 2 的首轴，返回两通道之和。一般有向 $P$ 给出两倍 ket 侧收缩，对称 $P$ 给出完整的固定势 AO 力。[格点算例](../ao/test/verify_grid_integrals.py)在同一体系逐原子对照这两种收缩。CUDA 积分器的 `fvl` 在设备上执行，`dvlocal` 使用原生 CPU 内核。[力收缩](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_fvl.cpp#L65-L79) · [单侧 AO 梯度积分](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_hamilt/module_gint/gint_dvlocal.cpp#L46-L54) · [按移动原子组装](https://github.com/deepmodeling/abacus-develop/blob/5064965fa8c9fc13b05ef9a2215337672d5ac277/source/source_lcao/module_operator_lcao/veff_dh.cpp#L70-L87)
 
 ## Si SOC 验收
 
